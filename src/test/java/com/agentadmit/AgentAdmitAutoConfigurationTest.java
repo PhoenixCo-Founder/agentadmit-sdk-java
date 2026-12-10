@@ -138,4 +138,17 @@ class AgentAdmitAutoConfigurationTest {
                     assertThat(ctx).hasSingleBean(IntrospectionClient.class);
                 });
     }
+
+    /**
+     * An app that component-scans com.agentadmit picks up the nested
+     * configuration classes directly; a non-web one without AspectJ must
+     * still start (the guard applies to servlet apps only).
+     */
+    @Test
+    void componentScannedNonWebAppWithoutAspectJStarts() {
+        new ApplicationContextRunner()
+                .withClassLoader(new FilteredClassLoader("org.aspectj."))
+                .withUserConfiguration(AgentAdmitAutoConfiguration.ServletEnforcementConfiguration.AspectJMissingConfiguration.class)
+                .run(ctx -> assertThat(ctx).hasNotFailed());
+    }
 }

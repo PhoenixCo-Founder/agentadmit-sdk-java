@@ -147,6 +147,7 @@ public class AgentAdmitAutoConfiguration {
          * The scope-enforcement aspect, registered when AspectJ is present.
          */
         @Configuration(proxyBeanMethods = false)
+        @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
         @ConditionalOnClass(name = "org.aspectj.lang.annotation.Aspect")
         @EnableAspectJAutoProxy
         static class AspectEnforcementConfiguration {
@@ -166,8 +167,11 @@ public class AgentAdmitAutoConfiguration {
         /**
          * Stops startup when AspectJ is missing: without the aspect every
          * {@link RequireScope} endpoint would accept a token of any scope.
+         * Carries the servlet condition itself too, so an app that
+         * component-scans {@code com.agentadmit} gets the same behavior.
          */
         @Configuration(proxyBeanMethods = false)
+        @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
         @ConditionalOnMissingClass("org.aspectj.lang.annotation.Aspect")
         static class AspectJMissingConfiguration {
 
