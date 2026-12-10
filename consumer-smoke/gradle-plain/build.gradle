@@ -1,0 +1,14 @@
+// Plain Java app built with Gradle: the SDK's optional Spring dependencies
+// must not reach its runtime classpath (checked by CI on the printed tree).
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    implementation "com.agentadmit:agentadmit-sdk:${findProperty('sdkVersion') ?: '2.0.0'}"
+}
