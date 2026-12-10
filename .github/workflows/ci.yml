@@ -3,6 +3,16 @@
 # Added alongside the 1.5.1 consent-order fix: publish.yml only runs tests at
 # tag time, so nothing gated pushes or pull requests before this workflow.
 # Action versions are pinned to exact SHAs per supply chain policy.
+#
+# 2.0.0: Spring is an optional dependency, so the SDK must work on every
+# Spring Boot line it supports (README "Requirements"):
+#   - `test`: build + unit tests compiled AND run on each line.
+#   - `consumer-smoke`: the jar built ONCE on the compile line (3.5) runs inside
+#     real consumer apps of each line (binary compatibility), with and without
+#     AspectJ, plus plain-Java apps (Maven and Gradle) whose dependency trees
+#     must hold no Spring, Tomcat or logback.
+# Versions per line are the ones each Spring Boot BOM manages; update them
+# together when a line gets a new patch release.
 
 name: CI
 
@@ -17,7 +27,16 @@ permissions:
 
 jobs:
   test:
+    name: test (Spring Boot ${{ matrix.boot }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { boot: '3.5.16', spring: '6.2.19', aspectj: '1.9.25.1', servlet: '6.0.0', logback: '1.5.34' }
+          - { boot: '4.0.10', spring: '7.0.11', aspectj: '1.9.27',   servlet: '6.1.0', logback: '1.5.38' }
+          - { boot: '4.1.3',  spring: '7.0.11', aspectj: '1.9.27',   servlet: '6.1.0', logback: '1.5.38' }
+          - { boot: '4.2.0',  spring: '7.1.0',  aspectj: '1.9.27',   servlet: '6.1.0', logback: '1.6.6' }
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
@@ -28,4 +47,75 @@ jobs:
           cache: 'maven'
 
       - name: Run tests
-        run: mvn --batch-mode test
+        run: >
+          mvn --batch-mode test
+          -Dspring-boot.version=${{ matrix.boot }}
+          -Dspring-framework.version=${{ matrix.spring }}
+          -Daspectj.version=${{ matrix.aspectj }}
+          -Djakarta-servlet.version=${{ matrix.servlet }}
+          -Dlogback.version=${{ matrix.logback }}
+
+  consumer-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'maven'
+
+      - name: Build the SDK jar once on the compile line and install it locally
+        run: mvn --batch-mode install -DskipTests -Dgpg.skip
+
+      - name: SDK version
+        id: sdk
+        run: echo "version=$(mvn -q help:evaluate -Dexpression=project.version -DforceStdout)" >> "$GITHUB_OUTPUT"
+
+      - name: Spring Boot apps, with AspectJ (scopes enforced)
+        working-directory: consumer-smoke/boot
+        run: |
+          set -e
+          V=${{ steps.sdk.outputs.version }}
+          mvn -B clean test -Dsdk.version=$V -Dspring-boot.version=3.5.16 -Daop.starter=spring-boot-starter-aop
+          for boot in 4.0.10 4.1.3 4.2.0; do
+            mvn -B clean test -Dsdk.version=$V -Dspring-boot.version=$boot -Daop.starter=spring-boot-starter-aspectj
+          done
+
+      - name: Spring Boot apps, without AspectJ (startup must fail closed)
+        working-directory: consumer-smoke/boot
+        run: |
+          set -e
+          V=${{ steps.sdk.outputs.version }}
+          for boot in 3.5.16 4.2.0; do
+            mvn -B clean test -Dsdk.version=$V -Dspring-boot.version=$boot -Daop.starter.skip=true -Dexpect.aspectj=false
+          done
+
+      - name: Plain Java app (no Spring, Tomcat or logback in the tree)
+        working-directory: consumer-smoke/plain
+        run: |
+          set -e
+          mvn -B clean test -Dsdk.version=${{ steps.sdk.outputs.version }}
+          mvn -B -q dependency:tree -Dsdk.version=${{ steps.sdk.outputs.version }} -Dscope=runtime -DoutputFile=tree.txt
+          cat tree.txt
+          if grep -E 'org\.springframework|tomcat|logback|snakeyaml|jakarta\.servlet' tree.txt; then
+            echo "plain-Java consumer resolved a framework jar from the SDK" >&2
+            exit 1
+          fi
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: '9.9.3'
+
+      - name: Plain Java app built with Gradle (same check on the runtime classpath)
+        working-directory: consumer-smoke/gradle-plain
+        run: |
+          set -e
+          gradle --no-daemon -q dependencies --configuration runtimeClasspath -PsdkVersion=${{ steps.sdk.outputs.version }} > tree.txt
+          cat tree.txt
+          grep -q 'com.agentadmit:agentadmit-sdk' tree.txt
+          if grep -E 'org\.springframework|tomcat|logback|snakeyaml|jakarta\.servlet' tree.txt; then
+            echo "Gradle plain-Java consumer resolved a framework jar from the SDK" >&2
+            exit 1
+          fi

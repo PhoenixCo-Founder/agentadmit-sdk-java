@@ -5,10 +5,10 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.agentadmit</groupId>
     <artifactId>agentadmit-sdk</artifactId>
-    <version>1.15.0</version>
+    <version>2.0.0</version>
     <packaging>jar</packaging>
     <name>AgentAdmit SDK for Java</name>
-    <description>User-mediated AI agent authorization for Spring Boot</description>
+    <description>User-mediated AI agent authorization for Spring Boot 3.5 and 4.x</description>
     <url>https://agentadmit.com</url>
     <licenses>
         <license>
@@ -30,26 +30,72 @@
     </scm>
     <properties>
         <java.version>17</java.version>
-        <spring-boot.version>3.2.0</spring-boot.version>
+        <!-- Compile line = the lowest supported Spring Boot line (3.5.x).
+             The SDK declares Spring as OPTIONAL: the host app's own Spring Boot
+             version is what runs. Supported range and why: README "Requirements".
+             CI overrides these four properties to build and test on every
+             supported line (.github/workflows/ci.yml). -->
+        <spring-boot.version>3.5.16</spring-boot.version>
+        <spring-framework.version>6.2.19</spring-framework.version>
+        <aspectj.version>1.9.25.1</aspectj.version>
+        <jakarta-servlet.version>6.0.0</jakarta-servlet.version>
+        <logback.version>1.5.34</logback.version>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
     </properties>
     <dependencies>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
-            <version>${spring-boot.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-aop</artifactId>
-            <version>${spring-boot.version}</version>
-        </dependency>
+        <!-- Required at runtime by every class, including the plain-Java
+             clients (IntrospectionClient, TokensClient, AlertsClient,
+             ConsentClient). No logging backend is brought in. -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>2.21.8</version>
         </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>2.0.18</version>
+        </dependency>
+
+        <!-- Spring integration (auto-configuration, filter, scope aspect).
+             Optional: never passed on to the app. A Spring Boot app brings
+             these with its own spring-boot-starter-web plus
+             spring-boot-starter-aop (Boot 3.x) or spring-boot-starter-aspectj
+             (Boot 4.x). Spring's guidance for auto-configuration libraries:
+             "mark the dependencies to the library as optional". -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+            <version>${spring-boot.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-webmvc</artifactId>
+            <version>${spring-framework.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-aop</artifactId>
+            <version>${spring-framework.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+            <version>${aspectj.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <!-- Supplied by the servlet container the app runs in. -->
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <version>${jakarta-servlet.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
@@ -58,17 +104,24 @@
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-test-autoconfigure</artifactId>
+            <artifactId>spring-boot-test</artifactId>
             <version>${spring-boot.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <!-- Mock servlet classes (MockHttpServletRequest/Response, MockFilterChain)
-                 for filter tests. 6.1.1 = the Spring Framework release paired with
-                 Boot 3.2.0. Test scope only. -->
+                 for filter tests. Test scope only. -->
             <groupId>org.springframework</groupId>
             <artifactId>spring-test</artifactId>
-            <version>6.1.1</version>
+            <version>${spring-framework.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <!-- Log capture in OwnerLinkTest (ListAppender). Test scope only:
+                 the SDK never brings a logging backend to the app. -->
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <version>${logback.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>

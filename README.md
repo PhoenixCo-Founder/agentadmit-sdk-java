@@ -9,7 +9,28 @@ User-mediated AI agent authorization. Plug-and-play for any Spring Boot app.
 
 ## Quick Start
 
-Add the dependency to your `pom.xml` or `build.gradle`. The SDK ships a Spring Boot auto-configuration (`META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`), so no `@ComponentScan` or manual bean registration is needed -- the filter and scope-enforcement aspect activate automatically when the jar is on the classpath.
+Add the SDK next to your app's own Spring Boot web and AOP starters. The SDK does not bring Spring, Tomcat or a logging backend: your app's Spring Boot version is what runs (see [Requirements](#requirements)).
+
+```xml
+<dependency>
+    <groupId>com.agentadmit</groupId>
+    <artifactId>agentadmit-sdk</artifactId>
+    <version>2.0.0</version>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-web</artifactId>
+</dependency>
+<!-- Spring Boot 4.x: spring-boot-starter-aspectj. Spring Boot 3.5: spring-boot-starter-aop. -->
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-aspectj</artifactId>
+</dependency>
+```
+
+Gradle: `implementation 'com.agentadmit:agentadmit-sdk:2.0.0'` with the same two starters.
+
+The SDK ships a Spring Boot auto-configuration (`META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`), so no `@ComponentScan` or manual bean registration is needed -- in a servlet (Spring MVC) app the filter and scope-enforcement aspect activate automatically when the jar is on the classpath.
 
 Configure via `application.yml`:
 
@@ -46,6 +67,29 @@ Your app now supports AI agent connections with:
 - Token generation and exchange
 - Mandatory introspection (every agent request validated through AgentAdmit)
 - Revocation
+
+## Requirements
+
+- **Java 17 or later.**
+- **Spring Boot 3.5.x, 4.0.x, 4.1.x or 4.2.x** (Spring Framework 6.2 or 7.x), servlet stack (Spring MVC). CI builds and tests the SDK on each of these lines, and runs the jar it builds (compiled once on 3.5) inside a consumer app of each line.
+  - Upstream support as read on Dec 9, 2026 (spring.io): 4.0.x until Dec 31, 2026, 4.1.x until Jul 31, 2027, 4.2.x until Dec 31, 2027 (open-source support). 3.5.x open-source support ended Jun 30, 2026 (commercial support continues); it stays in our range so a Boot 3 app can take an SDK fix without a framework major upgrade. 3.4 and older are outside the range we build and test on.
+- **AspectJ** through `spring-boot-starter-aop` (Boot 3.5) or `spring-boot-starter-aspectj` (Boot 4.x). `@RequireScope`, `@RequireScopeIfAgent` and `@RequirePresence` are enforced by an AspectJ aspect. If a servlet app runs without AspectJ, **startup fails** with a message naming the starter to add: without the aspect those endpoints would accept a valid token of any scope, so the SDK does not back off silently.
+- **Without Spring:** the HTTP clients (`IntrospectionClient`, `TokensClient`, `AlertsClient`, `ConsentClient`) and `Webhooks` work in a plain Java app. Their only runtime dependencies are `jackson-databind` and `slf4j-api` (bring your own SLF4J backend if you want their log lines).
+- In a Spring Boot app that is not a servlet web app (no Spring MVC, or a reactive app), the clients are registered as beans and the filter and aspect are not.
+
+## Upgrading from 1.x
+
+**Why 2.0.0.** 1.x declared `spring-boot-starter-web` and `spring-boot-starter-aop` 3.2.0 as ordinary compile dependencies. An app that manages its own Spring Boot version (a Spring Boot parent, an imported `spring-boot-dependencies` BOM, or its own newer starters) got its own versions. An app without that (plain Java, a Spring MVC app that is not Spring Boot, a WAR) received Spring Boot 3.2.0, Spring Framework 6.1.1, embedded Tomcat 10.1.16 and logback 1.4.11 from the SDK. Those versions are out of upstream support and have published security advisories (GitHub advisory database, Dec 9, 2026: 39 for `tomcat-embed-core` 10.1.16, 15 for `spring-webmvc` 6.1.1, 7 for `spring-web` 6.1.1, 1 for `spring-boot` 3.2.0). In 2.0.0 every Spring dependency is optional: the SDK never chooses your framework versions.
+
+**What can break on upgrade, and the fix:**
+
+1. **A Spring Boot app that uses `@RequireScope` but never declared an AOP starter** (it received AspectJ through the SDK): startup now fails with `AgentAdmit: @RequireScope, @RequireScopeIfAgent and @RequirePresence are enforced by an AspectJ aspect, and AspectJ ... is not on the classpath`. Add `spring-boot-starter-aop` (Boot 3.5) or `spring-boot-starter-aspectj` (Boot 4.x).
+2. **An app that ran on Tomcat, Spring or logback only because the SDK brought them:** declare `spring-boot-starter-web` (and the AOP starter) yourself, on a supported Spring Boot line.
+3. **Spring Boot 3.2 to 3.4:** outside the range 2.0.0 is built and tested on. Upgrade to 3.5.x or 4.x.
+
+Apps with their own `spring-boot-starter-web` and AOP/AspectJ starter on Boot 3.5 or 4.x need no change. Plain-Java users of the clients lose only jars they never used.
+
+**Staying on 1.x for now:** import a current `spring-boot-dependencies` BOM (or use a Spring Boot parent) so your Spring and Tomcat versions win over the ones 1.x declares.
 
 ## How It Works
 
