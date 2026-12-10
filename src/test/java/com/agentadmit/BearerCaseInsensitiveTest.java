@@ -144,6 +144,9 @@ class BearerCaseInsensitiveTest {
         @Override public void sendError(int sc, String msg) {}
         @Override public void sendError(int sc) {}
         @Override public void sendRedirect(String location) {}
+        // Abstract since Servlet 6.1 (Spring Boot 4.x); no @Override so the
+        // fake also compiles against Servlet 6.0 (Spring Boot 3.5).
+        public void sendRedirect(String location, int sc, boolean clearBuffer) {}
         @Override public void setDateHeader(String name, long date) {}
         @Override public void addDateHeader(String name, long date) {}
         @Override public void setHeader(String name, String value) {}
