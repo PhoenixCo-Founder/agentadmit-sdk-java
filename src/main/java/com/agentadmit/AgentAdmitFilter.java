@@ -310,6 +310,14 @@ public class AgentAdmitFilter implements Filter {
      */
     public static final String ACTION_BODY_SCOPES_ATTRIBUTE = "agentadmit.actionBodyScopes";
 
+    /**
+     * 2.1.0: request attribute set to {@code Boolean.TRUE} when this call's
+     * verify carried an amount. {@link ScopeEnforcementAspect} then runs the
+     * handler only when its own scope is the one declared on that verify, with
+     * or without {@link Options#forScopes(java.util.Set)}.
+     */
+    public static final String ACTION_MONEY_SENT_ATTRIBUTE = "agentadmit.actionMoneySent";
+
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
     static final String MONEY_WITHOUT_SCOPE_MESSAGE =
         "This route reports an amount, but the scope it enforces could not be determined.";
@@ -500,10 +508,12 @@ public class AgentAdmitFilter implements Filter {
                         money));
 
                 httpReq.setAttribute("agentadmit.authType", "agent");
-                if (scopeUsed != null) httpReq.setAttribute(DECLARED_SCOPE_ATTRIBUTE, scopeUsed);
-                if (options.bodyScopes() != null) {
-                    httpReq.setAttribute(ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
-                }
+                // Written (or removed) on EVERY verify, so a second pass of the
+                // filter over the same request (a forward) never leaves the
+                // scope of an earlier verification behind.
+                setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE, scopeUsed);
+                setOrRemove(httpReq, ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
+                setOrRemove(httpReq, ACTION_MONEY_SENT_ATTRIBUTE, money != null ? Boolean.TRUE : null);
                 httpReq.setAttribute("agentadmit.userId", result.userId());
                 httpReq.setAttribute("agentadmit.scopes", result.scopes());
                 httpReq.setAttribute("agentadmit.connectionId", result.connectionId());
@@ -580,6 +590,11 @@ public class AgentAdmitFilter implements Filter {
             logger.debug("AgentAdmit: action summary failed; omitting from telemetry", e);
             return null;
         }
+    }
+
+    private static void setOrRemove(HttpServletRequest request, String name, Object value) {
+        if (value == null) request.removeAttribute(name);
+        else request.setAttribute(name, value);
     }
 
     private static void writeError(HttpServletResponse response, int status, String error, String description)

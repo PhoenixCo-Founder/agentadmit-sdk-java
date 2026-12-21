@@ -485,9 +485,14 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
                     // "50.00", "USD", and an optional "Alex Rivera". textValue()
                     // is null for a number, so a JSON number fails the call
                     // instead of being rounded into a string.
+                    JsonNode payee = p.path("payee_name");
+                    if (!payee.isMissingNode() && !payee.isNull() && !payee.isTextual()) {
+                        // A payee given in another type fails the call
+                        // instead of vanishing from the confirmation.
+                        throw new IllegalArgumentException("payee_name must be a string");
+                    }
                     return ActionMoney.of(p.path("amount_text").textValue(),
-                        p.path("currency").textValue(),
-                        p.path("payee_name").textValue());
+                        p.path("currency").textValue(), payee.textValue());
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
@@ -510,7 +515,10 @@ public Payment pay(@RequestBody PaymentRequest request) { ... }
   one the filter's constructor throws. An empty set is refused. If the lookup
   before dispatch fails and the request still reaches a handler whose
   `@RequireScope` is in the set, `@RequireScope` answers HTTP 500
-  `server_error` and the handler does not run.
+  `server_error` and the handler does not run. The same check runs, with or
+  without `forScopes`, on every call whose verify carried an amount: the
+  handler runs only when its `@RequireScope` is the scope that verify
+  declared.
 - Without `forScopes` the options apply on every request with an AgentAdmit
   token, as in 2.0: your providers then return `null` for routes that are not
   payments. The filter reads the raw body and replays it as a stream and a

@@ -697,4 +697,48 @@ class ActionMoneyTest {
         assertSame(PROCEEDED, filterThenPaymentHandler(r -> null, plain,
             AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay")));
     }
+
+    @Test
+    void moneyWithoutForScopesRunsOnlyTheHandlerOfTheDeclaredScope() throws Throwable {
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"));
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        assertNull(filterThenPaymentHandler(r -> "write:orders", resp, options),
+            "money verified for write:orders never runs the write:payments handler");
+        assertEquals(500, resp.getStatus());
+        assertSame(PROCEEDED, filterThenPaymentHandler(r -> "write:payments", new MockHttpServletResponse(), options));
+        // No money on this call: the aspect is unchanged.
+        assertSame(PROCEEDED, filterThenPaymentHandler(r -> "write:orders", new MockHttpServletResponse(),
+            AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> null)));
+    }
+
+    @Test
+    void aSecondPassOverTheSameRequestLeavesNoEarlierScopeBehind() throws Throwable {
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        MockHttpServletRequest req = post("{}");
+        MockFilterChain first = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Capturing(stub(200, ACTIVE_BODY)), r -> "write:payments", options)
+            .doFilter(req, new MockHttpServletResponse(), first);
+        jakarta.servlet.http.HttpServletRequest passed = (jakarta.servlet.http.HttpServletRequest) first.getRequest();
+        assertEquals("write:payments", passed.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE));
+        // The forward: same request object, the lookup now fails.
+        MockFilterChain second = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Capturing(stub(200, ACTIVE_BODY)), r -> null, options)
+            .doFilter(passed, new MockHttpServletResponse(), second);
+        jakarta.servlet.http.HttpServletRequest again = (jakarta.servlet.http.HttpServletRequest) second.getRequest();
+        assertNull(again.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE), "the earlier scope is removed");
+        assertNull(again.getAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE));
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+            new org.springframework.web.context.request.ServletRequestAttributes(again, resp));
+        try {
+            RequireScope annotation = PaymentsController.class.getMethod("pay").getAnnotation(RequireScope.class);
+            assertNull(new ScopeEnforcementAspect().enforceScope(proceeding(), annotation));
+            assertEquals(500, resp.getStatus());
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+    }
 }

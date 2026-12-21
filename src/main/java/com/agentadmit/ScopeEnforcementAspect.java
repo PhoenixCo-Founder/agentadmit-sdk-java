@@ -138,8 +138,13 @@ public class ScopeEnforcementAspect {
         // Otherwise the lookup before dispatch failed or found another
         // handler, and the amount, summary and digest of this call were never
         // sent: the call is refused, never run on the standing grant alone.
+        // The same holds for any call whose verify carried an amount: the
+        // amount was confirmed for the declared scope, not for another one.
         Object bodyScopes = request.getAttribute(AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE);
-        if (bodyScopes instanceof java.util.Set<?> set && set.contains(requiredScope)
+        boolean scopeMustMatch =
+            (bodyScopes instanceof java.util.Set<?> set && set.contains(requiredScope))
+            || Boolean.TRUE.equals(request.getAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE));
+        if (scopeMustMatch
                 && !requiredScope.equals(request.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE))) {
             HttpServletResponse response = getCurrentResponse();
             response.setStatus(500);
