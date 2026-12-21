@@ -217,6 +217,19 @@ public class AgentAdmitFilter implements Filter {
      */
     public static final long DEFAULT_MAX_ACTION_BODY_BYTES = 10L << 20;
 
+    /**
+     * 2.1.0: request attribute holding the
+     * {@link AgentAdmitException.ActionMoneyOptionError} when the filter
+     * refused a call because the action money could not be read (your
+     * provider's exception on {@code getAppError()}). Server side only: it is
+     * never written to the response.
+     */
+    public static final String ACTION_MONEY_ERROR_ATTRIBUTE = "agentadmit.actionMoneyError";
+
+    /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
+    static final String MONEY_WITHOUT_SCOPE_MESSAGE =
+        "This route reports an amount, but the scope it enforces could not be determined.";
+
     /** The largest limit that can be set: a Java byte array holds a little under 2 GiB. */
     public static final long MAX_SETTABLE_BODY_BYTES = Integer.MAX_VALUE - 16L;
 
@@ -346,10 +359,24 @@ public class AgentAdmitFilter implements Filter {
                 } catch (RuntimeException e) {
                     logger.warn("AgentAdmit: action money provider failed ({}); call refused",
                         e.getClass().getName());
+                    httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
+                        new AgentAdmitException.ActionMoneyOptionError(e));
                     writeError((HttpServletResponse) response, 500, "server_error",
                         AgentAdmitException.ActionMoneyOptionError.MESSAGE);
                     return;
                 }
+            }
+
+            // 2.1.0: a confirmation is staged only for a call that declares
+            // the scope it exercises. Money without a usable scope is never
+            // sent on a standing grant alone: the call fails locally.
+            String scopeUsed = resolveScopeUsed(httpReq);
+            if (money != null && (scopeUsed == null || scopeUsed.isBlank())) {
+                logger.warn("AgentAdmit: action money given but the route's scope could not be resolved; call refused");
+                httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
+                    new AgentAdmitException.ActionMoneyOptionError(null));
+                writeError((HttpServletResponse) response, 500, "server_error", MONEY_WITHOUT_SCOPE_MESSAGE);
+                return;
             }
 
             try {
@@ -360,7 +387,7 @@ public class AgentAdmitFilter implements Filter {
                 IntrospectionClient.IntrospectionResult result =
                     introspectionClient.verify(token, VerifyTelemetry.forRequest(
                         httpReq,
-                        resolveScopeUsed(httpReq),
+                        scopeUsed,
                         VerifyTelemetry.requestDigestFor(body),
                         describeAction(httpReq, body),
                         money));

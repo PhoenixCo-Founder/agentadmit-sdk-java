@@ -79,9 +79,13 @@ public record ActionMoney(String amount, String currency, String payee) {
      * one from constructing {@link ActionMoney}) FAILS the call with HTTP 500
      * {@code server_error}: nothing is sent to verify and the handler does
      * not run, because a money value you meant the person to sign must never
-     * vanish silently. Your exception is kept on
-     * {@link AgentAdmitException.ActionMoneyOptionError#getAppError()} and is
-     * never written to the response.
+     * vanish silently. Your exception is kept, server side only, on the
+     * request attribute {@value AgentAdmitFilter#ACTION_MONEY_ERROR_ATTRIBUTE}
+     * as an {@link AgentAdmitException.ActionMoneyOptionError} (see
+     * {@code getAppError()}), and is never written to the response. A route
+     * that gives money must also declare the scope it enforces (the
+     * auto-configured resolver does for {@code @RequireScope}); money without
+     * a resolvable scope fails the call the same way.
      */
     @FunctionalInterface
     public interface Provider {

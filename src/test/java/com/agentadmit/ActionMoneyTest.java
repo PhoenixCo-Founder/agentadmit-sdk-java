@@ -159,6 +159,59 @@ class ActionMoneyTest {
             assertNull(chain.getRequest(), "the handler does not run");
             assertTrue(client.bodies.isEmpty(), "verify is not called");
         }
+        // The app's own exception is kept server side, on the request.
+        RuntimeException app = new IllegalStateException("app");
+        MockHttpServletRequest req = post("{}");
+        filter(new Capturing(stub(200, ACTIVE_BODY)),
+            AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> { throw app; }))
+            .doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+        Object kept = req.getAttribute(AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE);
+        assertInstanceOf(AgentAdmitException.ActionMoneyOptionError.class, kept);
+        assertSame(app, ((AgentAdmitException.ActionMoneyOptionError) kept).getAppError());
+    }
+
+    @Test
+    void moneyWithoutAResolvableScopeFailsBeforeVerify() throws Exception {
+        for (RequiredScopeResolver resolver : List.<RequiredScopeResolver>of(
+                r -> null, r -> " ", r -> { throw new IllegalStateException("no mapping"); })) {
+            Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+            new AgentAdmitFilter(config(), client, resolver,
+                AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("50.00", "USD")))
+                .doFilter(post("{}"), resp, chain);
+            assertEquals(500, resp.getStatus());
+            assertEquals("server_error", json(resp).get("error"));
+            assertTrue(client.bodies.isEmpty(), "nothing is sent to verify");
+            assertNull(chain.getRequest());
+        }
+        // A call without money on such a route is unchanged.
+        Capturing plain = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), plain, r -> null,
+            AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> null))
+            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        assertEquals(1, plain.bodies.size());
+        assertNotNull(chain.getRequest());
+    }
+
+    @Test
+    void aMissingStreamWithADeclaredLengthIsUnreadable() throws Exception {
+        for (boolean money : new boolean[] {false, true}) {
+            MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/payments") {
+                @Override public long getContentLengthLong() { return 5; }
+                @Override public jakarta.servlet.ServletInputStream getInputStream() { return null; }
+            };
+            req.addHeader("Authorization", "Bearer ag_at_dummy_token");
+            Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            AgentAdmitFilter.Options o = money
+                ? AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("1", "USD"))
+                : AgentAdmitFilter.Options.withActionSummary((r, b) -> "s");
+            filter(client, o).doFilter(req, resp, new MockFilterChain());
+            assertEquals(money ? 500 : 400, resp.getStatus());
+            assertTrue(client.bodies.isEmpty());
+        }
     }
 
     @Test

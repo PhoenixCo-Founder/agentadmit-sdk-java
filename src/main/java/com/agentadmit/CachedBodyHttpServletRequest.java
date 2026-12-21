@@ -57,6 +57,9 @@ class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
         }
         try (InputStream in = request.getInputStream()) {
             if (in == null) {
+                if (declared > 0) {
+                    throw new IOException("request body stream missing");
+                }
                 this.body = new byte[0];
             } else {
                 byte[] read = in.readNBytes((int) Math.min(maxBytes + 1, AgentAdmitFilter.MAX_SETTABLE_BODY_BYTES + 1));

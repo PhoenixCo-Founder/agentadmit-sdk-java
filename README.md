@@ -475,8 +475,12 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
                                 RequiredScopeResolver scopeResolver,
                                 ObjectMapper mapper) {
     return new AgentAdmitFilter(config, introspectionClient, scopeResolver,
-        AgentAdmitFilter.Options.withActionSummary((request, body) -> "Pay invoice 1042")
+        AgentAdmitFilter.Options.withActionSummary((request, body) ->
+                isPayment(request) ? "Pay invoice 1042" : null)
             .withActionMoney((request, body) -> {
+                // The filter runs on every agent route: return null for any
+                // route that is not a payment, or a GET without a body fails.
+                if (!isPayment(request)) return null;
                 try {
                     JsonNode p = mapper.readTree(body);
                     // "50.00", "USD", and an optional "Alex Rivera"
@@ -487,6 +491,10 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
                     throw new UncheckedIOException(e);
                 }
             }));
+}
+
+static boolean isPayment(HttpServletRequest request) {
+    return "POST".equals(request.getMethod()) && "/api/payments".equals(request.getRequestURI());
 }
 ```
 
@@ -510,7 +518,15 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
   a body the SDK could not read, fails the call: the filter answers HTTP 500
   `server_error` with a fixed sentence, nothing is sent to verify and your
   handler does not run. Unlike a summary, the money is not left out silently.
-  The log line names the exception class only, not its message.
+  The log line names the exception class only, not its message; your
+  exception is on the request attribute
+  `AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE` (an
+  `ActionMoneyOptionError`, `getAppError()`) for your own error handling.
+- A route that gives money must declare the scope it enforces, which the
+  auto-configured `RequiredScopeResolver` does for `@RequireScope` routes. When
+  the scope cannot be resolved, the filter answers HTTP 500 `server_error` and
+  sends nothing, so the payment is not verified without the scope that
+  decides whether it needs a confirmation.
 - The filter reads the request body once (replayed for your controller) and
   sends its `sha256:` digest, as the action summary does. Each callback gets
   its own copy of the body bytes, so nothing a callback does to them changes
