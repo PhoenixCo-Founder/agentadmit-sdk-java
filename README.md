@@ -493,8 +493,11 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
             }));
 }
 
+// The path inside the app (the servlet context path taken off), so the
+// check holds when the app is deployed under /shop or any other context.
 static boolean isPayment(HttpServletRequest request) {
-    return "POST".equals(request.getMethod()) && "/api/payments".equals(request.getRequestURI());
+    String path = request.getRequestURI().substring(request.getContextPath().length());
+    return "POST".equals(request.getMethod()) && "/api/payments".equals(path);
 }
 ```
 
@@ -551,7 +554,9 @@ static boolean isPayment(HttpServletRequest request) {
   of unknown length cannot be told from an empty one.
 - Direct callers pass the money on
   `VerifyTelemetry.forRequest(request, scope, digest, summary, money)` or the
-  eight-argument `VerifyTelemetry` constructor.
+  eight-argument `VerifyTelemetry` constructor. With money, the scope must be
+  given, non-blank and at most 120 characters, or the constructor throws
+  `IllegalArgumentException` before any request.
 - On the retry, give the same three values: a retry whose values differ is
   refused with `attestation_status: "action_mismatch"`.
 - The `confirmation` and `declined` blocks (`amount()`, `currency()`,

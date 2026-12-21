@@ -44,7 +44,9 @@ import jakarta.servlet.http.HttpServletRequest;
  * @param requestDigest {@code sha256:} digest of the request body, or {@code null}
  * @param actionSummary the app's description of this action for the human, or {@code null}
  * @param actionMoney the amount, currency and payee of this action (2.1.0), or {@code null};
- *        sent exactly as given, never normalized
+ *        sent exactly as given, never normalized. With money, {@code scopeUsed}
+ *        must be non-blank and at most {@value #MAX_SCOPE_USED_LENGTH} characters,
+ *        or the constructor throws {@link IllegalArgumentException}
  */
 public record VerifyTelemetry(
     String scopeUsed,
@@ -87,6 +89,15 @@ public record VerifyTelemetry(
      * @param method    the HTTP method, or {@code null}
      */
     public VerifyTelemetry {
+        // 2.1.0: money is only ever verified together with the exact scope
+        // the call exercises: that scope decides whether it needs a human
+        // confirmation. Refused here, before any request, for every caller.
+        if (actionMoney != null && (scopeUsed == null || scopeUsed.isBlank()
+                || scopeUsed.length() > MAX_SCOPE_USED_LENGTH)) {
+            throw new IllegalArgumentException(
+                "actionMoney needs the non-blank scope this call exercises (at most "
+                    + MAX_SCOPE_USED_LENGTH + " characters)");
+        }
         scopeUsed = truncate(blankToNull(scopeUsed), MAX_SCOPE_USED_LENGTH);
         endpoint = truncate(stripQuery(blankToNull(endpoint)), MAX_ENDPOINT_LENGTH);
         method = truncate(upper(blankToNull(method)), MAX_METHOD_LENGTH);

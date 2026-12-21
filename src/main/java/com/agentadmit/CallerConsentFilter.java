@@ -182,7 +182,7 @@ public class CallerConsentFilter implements Filter {
                 // bound_exceeded): always a 403 denial with the canonical
                 // body for the code — never a pass-through.
                 httpResp.setStatus(e.getStatusCode());
-                httpResp.setContentType("application/json");
+                httpResp.setContentType("application/json;charset=UTF-8");
                 httpResp.getWriter().write(e.getResponseBody());
                 return;
             } catch (AgentAdmitException e) {
@@ -319,7 +319,7 @@ public class CallerConsentFilter implements Filter {
     private static void writeError(HttpServletResponse response, int status, String error, String description)
             throws IOException {
         response.setStatus(status);
-        response.setContentType("application/json");
+        response.setContentType("application/json;charset=UTF-8");
         response.getWriter().write(
             "{\"error\":\"" + error + "\",\"error_description\":\""
                 + description.replace("\"", "\\\"") + "\"}");

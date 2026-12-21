@@ -340,6 +340,8 @@ public class AgentAdmitFilter implements Filter {
                 } catch (IOException | RuntimeException e) {
                     logger.debug("AgentAdmit: request body could not be read: {}", e.getClass().getName());
                     if (options.actionMoney() != null) {
+                        httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
+                            new AgentAdmitException.ActionMoneyOptionError(null));
                         writeError((HttpServletResponse) response, 500, "server_error",
                             AgentAdmitException.ActionMoneyOptionError.MESSAGE);
                     } else {
@@ -371,7 +373,8 @@ public class AgentAdmitFilter implements Filter {
             // the scope it exercises. Money without a usable scope is never
             // sent on a standing grant alone: the call fails locally.
             String scopeUsed = resolveScopeUsed(httpReq);
-            if (money != null && (scopeUsed == null || scopeUsed.isBlank())) {
+            if (money != null && (scopeUsed == null || scopeUsed.isBlank()
+                    || scopeUsed.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH)) {
                 logger.warn("AgentAdmit: action money given but the route's scope could not be resolved; call refused");
                 httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
                     new AgentAdmitException.ActionMoneyOptionError(null));
@@ -424,7 +427,7 @@ public class AgentAdmitFilter implements Filter {
                 // continued.
                 HttpServletResponse httpResp = (HttpServletResponse) response;
                 httpResp.setStatus(e.getStatusCode());
-                httpResp.setContentType("application/json");
+                httpResp.setContentType("application/json;charset=UTF-8");
                 httpResp.getWriter().write(e.getResponseBody());
                 return;
             } catch (AgentAdmitException.ActionFieldsRejectedError e) {
@@ -435,7 +438,7 @@ public class AgentAdmitFilter implements Filter {
             } catch (AgentAdmitException e) {
                 HttpServletResponse httpResp = (HttpServletResponse) response;
                 httpResp.setStatus(e.getStatusCode());
-                httpResp.setContentType("application/json");
+                httpResp.setContentType("application/json;charset=UTF-8");
                 httpResp.getWriter().write(
                     "{\"error\":\"" + (e.getStatusCode() == 401 ? "invalid_token" : "introspection_failed") +
                     "\",\"error_description\":\"" + e.getMessage().replace("\"", "\\\"") + "\"}"
@@ -477,7 +480,7 @@ public class AgentAdmitFilter implements Filter {
         out.put("error", error);
         out.put("error_description", description);
         response.setStatus(status);
-        response.setContentType("application/json");
+        response.setContentType("application/json;charset=UTF-8");
         response.getWriter().write(JSON.writeValueAsString(out));
     }
 

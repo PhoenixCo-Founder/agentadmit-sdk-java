@@ -240,7 +240,7 @@ class ActionMoneyTest {
         Capturing client = new Capturing(stub(400, rejected));
         AgentAdmitException.ActionFieldsRejectedError err = assertThrows(
             AgentAdmitException.ActionFieldsRejectedError.class,
-            () -> client.verify("ag_at_x", new VerifyTelemetry(null, null, null, false, null, null, null,
+            () -> client.verify("ag_at_x", new VerifyTelemetry("write:payments", null, null, false, null, null, null,
                 ActionMoney.of("50", "USD"))));
         assertEquals(List.of("action_amount"), err.getInvalidFields());
         assertTrue(err.getDescription().contains("decimals"));
@@ -361,6 +361,8 @@ class ActionMoneyTest {
         assertEquals(500, r2.getStatus());
         assertEquals("server_error", json(r2).get("error"));
         assertTrue(c2.bodies.isEmpty());
+        assertInstanceOf(AgentAdmitException.ActionMoneyOptionError.class,
+            shortMoney.getAttribute(AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE));
 
         // A stream already taken through getReader() by an earlier filter.
         MockHttpServletRequest readEarlier = post("{}");
@@ -400,5 +402,118 @@ class ActionMoneyTest {
         assertEquals(VerifyTelemetry.requestDigestFor("{\"a\":1}".getBytes(StandardCharsets.UTF_8)),
             client.bodies.get(0).get("request_digest"));
         assertEquals("{\"a\":1}", new String(chain.getRequest().getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void directCallersCannotSendMoneyWithoutTheExactScope() {
+        ActionMoney m = ActionMoney.of("50.00", "USD");
+        for (String scope : new String[] {null, "", "   ", "s".repeat(VerifyTelemetry.MAX_SCOPE_USED_LENGTH + 1)}) {
+            assertThrows(IllegalArgumentException.class,
+                () -> new VerifyTelemetry(scope, "/p", "POST", false, null, null, null, m));
+            assertThrows(IllegalArgumentException.class,
+                () -> VerifyTelemetry.forRequest(post("{}"), scope, null, null, m));
+        }
+        String atLimit = "s".repeat(VerifyTelemetry.MAX_SCOPE_USED_LENGTH);
+        assertEquals(atLimit, new VerifyTelemetry(atLimit, null, null, false, null, null, null, m).scopeUsed());
+        assertNull(new VerifyTelemetry(null, null, null, false, null, null, null, null).scopeUsed(),
+            "without money nothing changes");
+
+        Capturing filterClient = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        try {
+            new AgentAdmitFilter(config(), filterClient, r -> "s".repeat(VerifyTelemetry.MAX_SCOPE_USED_LENGTH + 1),
+                AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> m))
+                .doFilter(post("{}"), resp, new MockFilterChain());
+        } catch (Exception e) {
+            fail(e);
+        }
+        assertEquals(500, resp.getStatus(), "an overlong scope is never cut to a prefix with money");
+        assertTrue(filterClient.bodies.isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aNonAsciiPayeeReachesTheAgentIntact() throws Exception {
+        String body = "{\"active\":true,\"error\":\"confirmation_required\",\"confirmation\":{"
+            + CONFIRMATION_BASE + ",\"amount\":\"50.00\",\"currency\":\"USD\",\"payee\":\"\u674e\u660e\"}}";
+        String declined = "{\"active\":true,\"error\":\"confirmation_declined\",\"declined\":{"
+            + "\"action_session_id\":\"asess_abc\",\"declined_at\":\"t\",\"hold_until\":\"u\",\"scope\":\"write:payments\","
+            + "\"amount\":\"50.00\",\"currency\":\"USD\",\"payee\":\"\u674e\u660e\"}}";
+        for (String[] c : new String[][] {{body, "confirmation"}, {declined, "declined"}}) {
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            // The mock picks UTF-8 for JSON by itself; a real container may
+            // default to ISO-8859-1, so record what the filter declares.
+            String[] declared = {null};
+            jakarta.servlet.http.HttpServletResponseWrapper recording =
+                new jakarta.servlet.http.HttpServletResponseWrapper(resp) {
+                    @Override public void setContentType(String type) { declared[0] = type; super.setContentType(type); }
+                };
+            filter(new Capturing(stub(200, c[0])), AgentAdmitFilter.Options.defaults())
+                .doFilter(post("{}"), recording, new MockFilterChain());
+            assertNotNull(declared[0]);
+            assertTrue(declared[0].toLowerCase(java.util.Locale.ROOT).contains("charset=utf-8"), declared[0]);
+            Map<String, Object> out = MAPPER.readValue(
+                new String(resp.getContentAsByteArray(), StandardCharsets.UTF_8), Map.class);
+            assertEquals("\u674e\u660e", ((Map<String, Object>) out.get(c[1])).get("payee"));
+        }
+    }
+
+    @Test
+    void anUnknownLengthBodyIsBoundedByTheLookAhead() throws Exception {
+        for (int size : new int[] {4, 100}) {
+            int[] read = {0};
+            byte[] content = new byte[size];
+            java.util.Arrays.fill(content, (byte) 'a');
+            java.io.ByteArrayInputStream src = new java.io.ByteArrayInputStream(content);
+            MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/payments") {
+                @Override public long getContentLengthLong() { return -1; }
+                @Override public int getContentLength() { return -1; }
+                @Override public jakarta.servlet.ServletInputStream getInputStream() {
+                    return new jakarta.servlet.ServletInputStream() {
+                        @Override public boolean isFinished() { return src.available() == 0; }
+                        @Override public boolean isReady() { return true; }
+                        @Override public void setReadListener(jakarta.servlet.ReadListener l) { }
+                        @Override public int read() { int b = src.read(); if (b >= 0) read[0]++; return b; }
+                        @Override public int read(byte[] b, int off, int len) {
+                            int n = src.read(b, off, len); if (n > 0) read[0] += n; return n;
+                        }
+                    };
+                }
+            };
+            req.addHeader("Authorization", "Bearer ag_at_dummy_token");
+            Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+            boolean[] called = {false};
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+            filter(client, AgentAdmitFilter.Options.withActionSummary((r, b) -> { called[0] = true; return "s"; })
+                .withMaxBodyBytes(4)).doFilter(req, resp, chain);
+            if (size == 4) {
+                assertEquals(1, client.bodies.size(), "a body at the limit passes");
+            } else {
+                assertEquals(413, resp.getStatus());
+                assertTrue(read[0] <= 5, "read at most limit + 1 bytes, read " + read[0]);
+                assertFalse(called[0]);
+                assertTrue(client.bodies.isEmpty());
+                assertNull(chain.getRequest());
+            }
+        }
+    }
+
+    /** The README example's payment check, copied: holds under a servlet context path. */
+    private static boolean isPayment(jakarta.servlet.http.HttpServletRequest request) {
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        return "POST".equals(request.getMethod()) && "/api/payments".equals(path);
+    }
+
+    @Test
+    void theReadmePaymentCheckHoldsUnderAContextPath() {
+        MockHttpServletRequest shop = new MockHttpServletRequest("POST", "/shop/api/payments");
+        shop.setContextPath("/shop");
+        assertTrue(isPayment(shop));
+        assertTrue(isPayment(new MockHttpServletRequest("POST", "/api/payments")));
+        MockHttpServletRequest other = new MockHttpServletRequest("GET", "/shop/api/orders");
+        other.setContextPath("/shop");
+        assertFalse(isPayment(other));
+        assertFalse(isPayment(new MockHttpServletRequest("GET", "/api/payments")));
     }
 }
