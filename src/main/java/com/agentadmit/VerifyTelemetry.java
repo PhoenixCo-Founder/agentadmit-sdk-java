@@ -7,7 +7,8 @@ import jakarta.servlet.http.HttpServletRequest;
  *
  * <p>Every field is optional: a field that is unknown at the call site is
  * {@code null} and is omitted from the verify request body — never sent as
- * {@code null} or an empty string. The hosted service stamps the reported
+ * {@code null} or an empty string. One pairing is required (2.1.0): an
+ * {@code actionMoney} needs a non-blank {@code scopeUsed}. The hosted service stamps the reported
  * values onto the app's tamper-evident audit log; when a field is omitted the
  * audit row honestly records "not reported".
  *

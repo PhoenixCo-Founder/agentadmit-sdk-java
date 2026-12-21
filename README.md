@@ -464,9 +464,12 @@ SDK sends them as `action_amount`, `action_currency` and `action_payee` on the
 verify call. The hosted page shows them in a block of their own above your
 summary, under the caption "Amount and payee as reported by {your app}.", and
 the amount, currency and payee the person approved are part of what their
-passkey signs. A call that is not a payment returns `null`, and no money
-fields are sent for it; the body limit and read checks below are new in 2.1.0
-on every filter with an action summary or an action money option.
+passkey signs. Name the scopes of the routes that move money with
+`forScopes`: the filter reads the route's scope from the Spring MVC handler
+mapping before it touches the body, and on every other route it leaves the
+body, the form parameters and the callbacks alone. The body limit and read
+checks below are new in 2.1.0 on every filter with an action summary or an
+action money option.
 
 ```java
 @Bean
@@ -475,12 +478,8 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
                                 RequiredScopeResolver scopeResolver,
                                 ObjectMapper mapper) {
     return new AgentAdmitFilter(config, introspectionClient, scopeResolver,
-        AgentAdmitFilter.Options.withActionSummary((request, body) ->
-                isPayment(request) ? "Pay invoice 1042" : null)
+        AgentAdmitFilter.Options.withActionSummary((request, body) -> "Pay invoice 1042")
             .withActionMoney((request, body) -> {
-                // The filter runs on every agent route: return null for any
-                // route that is not a payment, or a GET without a body fails.
-                if (!isPayment(request)) return null;
                 try {
                     JsonNode p = mapper.readTree(body);
                     // "50.00", "USD", and an optional "Alex Rivera"
@@ -490,17 +489,29 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
-            }));
+            })
+            // Only routes whose @RequireScope is write:payments are read.
+            .forScopes(Set.of("write:payments")));
 }
 
-// The path inside the app (the servlet context path taken off), so the
-// check holds when the app is deployed under /shop or any other context.
-static boolean isPayment(HttpServletRequest request) {
-    String path = request.getRequestURI().substring(request.getContextPath().length());
-    return "POST".equals(request.getMethod()) && "/api/payments".equals(path);
-}
+@PostMapping("/api/payments")
+@RequireScope("write:payments")
+public Payment pay(@RequestBody PaymentRequest request) { ... }
 ```
 
+- `forScopes` decides by the scope of the handler the request dispatches to,
+  so every spelling of a path that reaches the same handler (a matrix
+  parameter such as `/api/payments;v=1`, an encoded character) is read the
+  same way. A route whose scope cannot be resolved is outside the set and is
+  verified without a digest, summary or money. `forScopes` needs a
+  `RequiredScopeResolver` (Spring Boot auto-configuration wires one); without
+  one the filter's constructor throws. An empty set is refused.
+- Without `forScopes` the options apply on every request with an AgentAdmit
+  token, as in 2.0: your providers then return `null` for routes that are not
+  payments. The filter reads the raw body and replays it as a stream and a
+  reader only, so a form or multipart route under such a filter can lose its
+  `getParameter` and `getParts` values. Use `forScopes` when the filter sits
+  in front of form or multipart routes.
 - Each value is a string in one accepted form, and the SDK sends it exactly
   as you give it: nothing is trimmed, re-cased, rounded or converted. The
   currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has

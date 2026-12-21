@@ -90,19 +90,39 @@ public class AgentAdmitFilter implements Filter {
      * filter's pre-1.11.0 behavior exactly.
      *
      * @param actionSummary describes the action for the human on a
-     *        confirm-each-time route. When set, the filter caches and digests
-     *        the raw request body and sends {@code request_digest} plus
-     *        {@code action_summary} on the verify call. When unset, neither is
-     *        sent — but the agent's attestation header is forwarded either way.
+     *        confirm-each-time route. When set (or when {@code actionMoney} is
+     *        set), the filter caches and digests the raw request body and
+     *        sends {@code request_digest}, plus {@code action_summary} when
+     *        the summary returns text, on the verify call. When neither is
+     *        set, no digest is sent, but the agent's attestation header is
+     *        forwarded either way.
      * @param reportOutcomeAfterResponse when true, the filter reports
      *        {@code executed} for final response status codes below 400 and
      *        {@code failed} for status codes 400 and above, after the app
      *        response has completed normally. Aborted/missing responses are
      *        never reported, and reporting failures are logged without
      *        replacing the app response.
+     * @param actionMoney 2.1.0: reads the amount, currency and payee of the
+     *        action. Money needs the scope the route enforces: a call with
+     *        money and no resolvable scope is refused (HTTP 500).
+     * @param maxBodyBytes 2.1.0: the largest body buffered on a route the
+     *        summary or money option applies to. A declared
+     *        {@code Content-Length} over it is refused unread; a body of
+     *        unknown length is read up to the limit plus one byte of
+     *        look-ahead.
+     * @param bodyScopes 2.1.0: the scopes whose routes the summary and money
+     *        options apply to, or {@code null} for every route with an
+     *        AgentAdmit token. When set, the filter resolves the route's scope
+     *        through the {@link RequiredScopeResolver} (the Spring MVC handler
+     *        mapping, so every spelling of a path that dispatches to the same
+     *        handler resolves the same scope) BEFORE it touches the body; on
+     *        any other route the body, the form parameters and the callbacks
+     *        are left alone and the call is verified as with
+     *        {@link #defaults()}.
      */
     public record Options(ActionSummary actionSummary, boolean reportOutcomeAfterResponse,
-                          ActionMoney.Provider actionMoney, long maxBodyBytes) {
+                          ActionMoney.Provider actionMoney, long maxBodyBytes,
+                          java.util.Set<String> bodyScopes) {
 
         /**
          * Canonical constructor; a {@code maxBodyBytes} of zero or less means
@@ -120,6 +140,31 @@ public class AgentAdmitFilter implements Filter {
         public Options {
             if (maxBodyBytes <= 0) maxBodyBytes = DEFAULT_MAX_ACTION_BODY_BYTES;
             if (maxBodyBytes > MAX_SETTABLE_BODY_BYTES) maxBodyBytes = MAX_SETTABLE_BODY_BYTES;
+            if (bodyScopes != null) {
+                // Set.copyOf refuses null elements; an empty set would apply
+                // the options nowhere, which is never what a caller means.
+                bodyScopes = java.util.Set.copyOf(bodyScopes);
+                if (bodyScopes.isEmpty()) {
+                    throw new IllegalArgumentException("bodyScopes must name at least one scope, or be null for every route");
+                }
+                for (String scope : bodyScopes) {
+                    if (scope.isBlank()) throw new IllegalArgumentException("bodyScopes holds a blank scope");
+                }
+            }
+        }
+
+        /**
+         * Constructor with the argument list of the first 2.1.0 builds: the
+         * options apply on every route with an AgentAdmit token.
+         *
+         * @param actionSummary              describes the action for the human, or {@code null}
+         * @param reportOutcomeAfterResponse report the observed outcome after the response
+         * @param actionMoney                reads the money of the action, or {@code null}
+         * @param maxBodyBytes               the largest body buffered; zero or less = the default
+         */
+        public Options(ActionSummary actionSummary, boolean reportOutcomeAfterResponse,
+                       ActionMoney.Provider actionMoney, long maxBodyBytes) {
+            this(actionSummary, reportOutcomeAfterResponse, actionMoney, maxBodyBytes, null);
         }
 
         /**
@@ -130,7 +175,7 @@ public class AgentAdmitFilter implements Filter {
          * @param reportOutcomeAfterResponse report the observed outcome after the response
          */
         public Options(ActionSummary actionSummary, boolean reportOutcomeAfterResponse) {
-            this(actionSummary, reportOutcomeAfterResponse, null, 0);
+            this(actionSummary, reportOutcomeAfterResponse, null, 0, null);
         }
 
         /**
@@ -143,7 +188,7 @@ public class AgentAdmitFilter implements Filter {
          * @return a copy carrying the provider
          */
         public Options withActionMoney(ActionMoney.Provider provider) {
-            return new Options(actionSummary, reportOutcomeAfterResponse, provider, maxBodyBytes);
+            return new Options(actionSummary, reportOutcomeAfterResponse, provider, maxBodyBytes, bodyScopes);
         }
 
         /**
@@ -154,7 +199,26 @@ public class AgentAdmitFilter implements Filter {
          * @return a copy carrying the limit
          */
         public Options withMaxBodyBytes(long bytes) {
-            return new Options(actionSummary, reportOutcomeAfterResponse, actionMoney, bytes);
+            return new Options(actionSummary, reportOutcomeAfterResponse, actionMoney, bytes, bodyScopes);
+        }
+
+        /**
+         * 2.1.0: these options, applied only on routes whose resolved scope is
+         * one of {@code scopes}. The filter decides from the scope BEFORE it
+         * reads the body, so a route outside the set keeps its body, its form
+         * parameters and its multipart parts untouched and is verified as
+         * with {@link #defaults()}. Needs a {@link RequiredScopeResolver}
+         * (Spring Boot auto-configuration wires one); a route whose scope
+         * cannot be resolved is outside the set.
+         *
+         * @param scopes the scopes of the routes that take a summary or money
+         * @return a copy carrying the scope set
+         * @throws IllegalArgumentException when the set is empty or holds a blank scope
+         * @throws NullPointerException when the set or one of its scopes is {@code null}
+         */
+        public Options forScopes(java.util.Set<String> scopes) {
+            java.util.Objects.requireNonNull(scopes, "scopes");
+            return new Options(actionSummary, reportOutcomeAfterResponse, actionMoney, maxBodyBytes, scopes);
         }
 
         /**
@@ -172,7 +236,7 @@ public class AgentAdmitFilter implements Filter {
          * @return default options
          */
         public static Options defaults() {
-            return new Options(null, false, null, 0);
+            return new Options(null, false, null, 0, null);
         }
 
         /**
@@ -212,8 +276,10 @@ public class AgentAdmitFilter implements Filter {
      * with a summary or money option, unless
      * {@link Options#withMaxBodyBytes(long)} says otherwise. The same number
      * as the Go SDK, which took it from Go's net/http cap on a URL-encoded
-     * form body. A larger body is answered 413 {@code request_too_large}
-     * before it is read.
+     * form body. A declared {@code Content-Length} over it is answered 413
+     * {@code request_too_large} before the body is read; a body of unknown
+     * length is read up to the limit plus one byte of look-ahead, then
+     * answered 413.
      */
     public static final long DEFAULT_MAX_ACTION_BODY_BYTES = 10L << 20;
 
@@ -288,6 +354,13 @@ public class AgentAdmitFilter implements Filter {
     public AgentAdmitFilter(AgentAdmitConfig config, IntrospectionClient introspectionClient,
                             @Nullable RequiredScopeResolver scopeResolver,
                             @Nullable Options options) {
+        if (options != null && options.bodyScopes() != null && scopeResolver == null) {
+            // 2.1.0: a scope set decides by the route's scope; without a
+            // resolver no route would ever match and the options would
+            // silently apply nowhere.
+            throw new IllegalArgumentException(
+                "Options.forScopes needs a RequiredScopeResolver to tell which routes are in the set");
+        }
         this.config = config;
         this.introspectionClient = introspectionClient;
         this.scopeResolver = scopeResolver;
@@ -325,8 +398,21 @@ public class AgentAdmitFilter implements Filter {
             // 2.1.0: the body is bounded BEFORE it is buffered, and a body
             // that cannot be read whole fails the call locally: a digest of a
             // prefix, or money read from one, is never sent.
+            //
+            // 2.1.0: with a scope set (Options.forScopes) the route's scope is
+            // resolved FIRST, from the handler mapping, and the body is read
+            // only on a route in the set: every other route keeps its body
+            // and form parameters as the container gives them.
+            boolean bodyRoute = options.actionSummary() != null || options.actionMoney() != null;
+            String scopeUsed = null;
+            boolean scopeResolved = false;
+            if (bodyRoute && options.bodyScopes() != null) {
+                scopeUsed = resolveScopeUsed(httpReq);
+                scopeResolved = true;
+                bodyRoute = scopeUsed != null && options.bodyScopes().contains(scopeUsed);
+            }
             byte[] body = null;
-            if (options.actionSummary() != null || options.actionMoney() != null) {
+            if (bodyRoute) {
                 try {
                     CachedBodyHttpServletRequest cached =
                         new CachedBodyHttpServletRequest(httpReq, options.maxBodyBytes());
@@ -355,7 +441,7 @@ public class AgentAdmitFilter implements Filter {
             // 2.1.0: the money of this action. A provider that throws fails
             // the call before verify; null means this request moves none.
             ActionMoney money = null;
-            if (options.actionMoney() != null) {
+            if (bodyRoute && options.actionMoney() != null) {
                 try {
                     money = options.actionMoney().money(httpReq, body.clone());
                 } catch (RuntimeException e) {
@@ -372,7 +458,7 @@ public class AgentAdmitFilter implements Filter {
             // 2.1.0: a confirmation is staged only for a call that declares
             // the scope it exercises. Money without a usable scope is never
             // sent on a standing grant alone: the call fails locally.
-            String scopeUsed = resolveScopeUsed(httpReq);
+            if (!scopeResolved) scopeUsed = resolveScopeUsed(httpReq);
             if (money != null && (scopeUsed == null || scopeUsed.isBlank()
                     || scopeUsed.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH)) {
                 logger.warn("AgentAdmit: action money given but the route's scope could not be resolved; call refused");
@@ -392,7 +478,7 @@ public class AgentAdmitFilter implements Filter {
                         httpReq,
                         scopeUsed,
                         VerifyTelemetry.requestDigestFor(body),
-                        describeAction(httpReq, body),
+                        bodyRoute ? describeAction(httpReq, body) : null,
                         money));
 
                 httpReq.setAttribute("agentadmit.authType", "agent");

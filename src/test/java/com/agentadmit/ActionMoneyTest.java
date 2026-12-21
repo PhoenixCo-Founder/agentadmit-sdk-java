@@ -499,21 +499,146 @@ class ActionMoneyTest {
         }
     }
 
-    /** The README example's payment check, copied: holds under a servlet context path. */
-    private static boolean isPayment(jakarta.servlet.http.HttpServletRequest request) {
-        String path = request.getRequestURI().substring(request.getContextPath().length());
-        return "POST".equals(request.getMethod()) && "/api/payments".equals(path);
+    /** A request whose form parameters are parsed lazily from the body, as a servlet container does. */
+    private static class LazyFormRequest extends MockHttpServletRequest {
+        private Map<String, String[]> parsed;
+        LazyFormRequest(String uri, String form) {
+            super("POST", uri);
+            addHeader("Authorization", "Bearer ag_at_dummy_token");
+            setContentType("application/x-www-form-urlencoded");
+            setContent(form.getBytes(StandardCharsets.UTF_8));
+        }
+        @Override public String getParameter(String name) {
+            if (parsed == null) {
+                parsed = new java.util.HashMap<>();
+                try {
+                    String raw = new String(getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                    for (String pair : raw.split("&")) {
+                        String[] kv = pair.split("=", 2);
+                        if (kv.length == 2) parsed.put(kv[0], new String[] {kv[1]});
+                    }
+                } catch (java.io.IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+            String[] v = parsed.get(name);
+            return v == null ? null : v[0];
+        }
     }
 
     @Test
-    void theReadmePaymentCheckHoldsUnderAContextPath() {
-        MockHttpServletRequest shop = new MockHttpServletRequest("POST", "/shop/api/payments");
-        shop.setContextPath("/shop");
-        assertTrue(isPayment(shop));
-        assertTrue(isPayment(new MockHttpServletRequest("POST", "/api/payments")));
-        MockHttpServletRequest other = new MockHttpServletRequest("GET", "/shop/api/orders");
-        other.setContextPath("/shop");
-        assertFalse(isPayment(other));
-        assertFalse(isPayment(new MockHttpServletRequest("GET", "/api/payments")));
+    void forScopesLeavesARouteOutsideTheSetUntouched() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.withActionSummary((r, b) -> {
+                calls.incrementAndGet();
+                return "Pay invoice 1042";
+            })
+            .withActionMoney((r, b) -> { calls.incrementAndGet(); return ActionMoney.of("50.00", "USD"); })
+            .forScopes(java.util.Set.of("write:payments"));
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain chain = new MockFilterChain();
+        LazyFormRequest form = new LazyFormRequest("/api/orders", "note=hello&qty=2");
+        new AgentAdmitFilter(config(), client, r -> "write:orders", options)
+            .doFilter(form, new MockHttpServletResponse(), chain);
+
+        assertSame(form, chain.getRequest(), "the request is passed on unwrapped");
+        assertEquals("hello", ((jakarta.servlet.http.HttpServletRequest) chain.getRequest()).getParameter("note"),
+            "the form parameters are still there for the controller");
+        assertEquals(0, calls.get(), "neither callback runs outside the set");
+        assertEquals(1, client.bodies.size());
+        Map<String, Object> sent = client.bodies.get(0);
+        assertEquals("write:orders", sent.get("scope_used"));
+        for (String key : List.of("request_digest", "action_summary", "action_amount", "action_currency", "action_payee")) {
+            assertFalse(sent.containsKey(key), key + " is not sent outside the set");
+        }
+    }
+
+    @Test
+    void forScopesAppliesOnARouteInTheSet() throws Exception {
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD", "Alex Rivera"))
+            .forScopes(java.util.Set.of("write:payments"));
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        new AgentAdmitFilter(config(), client, r -> "write:payments", options)
+            .doFilter(post("{\"amount\":\"50.00\"}"), new MockHttpServletResponse(), new MockFilterChain());
+        Map<String, Object> sent = client.bodies.get(0);
+        assertEquals("50.00", sent.get("action_amount"));
+        assertEquals("Alex Rivera", sent.get("action_payee"));
+        assertNotNull(sent.get("request_digest"));
+        // An unresolvable scope is outside the set: verified as with defaults, nothing read.
+        Capturing none = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), none, r -> null, options)
+            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        assertNotNull(chain.getRequest());
+        assertFalse(none.bodies.get(0).containsKey("request_digest"));
+        assertFalse(none.bodies.get(0).containsKey("action_amount"));
+    }
+
+    @Test
+    void forScopesRefusesAnEmptySetAndNeedsAResolver() {
+        AgentAdmitFilter.Options base = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> null);
+        assertThrows(IllegalArgumentException.class, () -> base.forScopes(java.util.Set.of()));
+        assertThrows(IllegalArgumentException.class, () -> base.forScopes(java.util.Set.of(" ")));
+        assertThrows(NullPointerException.class, () -> base.forScopes(null));
+        AgentAdmitFilter.Options scoped = base.forScopes(java.util.Set.of("write:payments"));
+        assertThrows(IllegalArgumentException.class,
+            () -> new AgentAdmitFilter(config(), new Capturing(stub(200, ACTIVE_BODY)), null, scoped));
+        // The scope set survives the other copy methods.
+        assertEquals(java.util.Set.of("write:payments"), scoped.withMaxBodyBytes(1024).bodyScopes());
+        assertEquals(java.util.Set.of("write:payments"),
+            scoped.withActionMoney((r, b) -> null).bodyScopes());
+    }
+
+    @org.springframework.web.bind.annotation.RestController
+    static class PaymentsController {
+        @org.springframework.web.bind.annotation.PostMapping("/api/payments")
+        @RequireScope("write:payments")
+        public String pay() { return "ok"; }
+
+        @org.springframework.web.bind.annotation.PostMapping("/api/orders")
+        @RequireScope("write:orders")
+        public String order() { return "ok"; }
+    }
+
+    private static org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping realMapping() {
+        org.springframework.web.context.support.StaticWebApplicationContext ctx =
+            new org.springframework.web.context.support.StaticWebApplicationContext();
+        ctx.registerSingleton("payments", PaymentsController.class);
+        ctx.refresh();
+        org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping mapping =
+            new org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping();
+        mapping.setApplicationContext(ctx);
+        mapping.afterPropertiesSet();
+        return mapping;
+    }
+
+    @Test
+    void anotherSpellingOfThePaymentPathResolvesTheSameScopeThroughMvc() throws Exception {
+        var mapping = realMapping();
+        HandlerMappingScopeResolver resolver = new HandlerMappingScopeResolver(() -> mapping);
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        for (String uri : List.of("/api/payments", "/api/payments;v=1", "/api/%70ayments")) {
+            Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+            MockHttpServletRequest req = post("{}");
+            req.setRequestURI(uri);
+            new AgentAdmitFilter(config(), client, resolver, options)
+                .doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+            assertEquals(1, client.bodies.size(), uri);
+            assertEquals("write:payments", client.bodies.get(0).get("scope_used"), uri);
+            assertEquals("50.00", client.bodies.get(0).get("action_amount"), uri);
+        }
+        // The orders route resolves its own scope and keeps its form body.
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain chain = new MockFilterChain();
+        LazyFormRequest form = new LazyFormRequest("/api/orders", "note=hello");
+        new AgentAdmitFilter(config(), client, resolver, options)
+            .doFilter(form, new MockHttpServletResponse(), chain);
+        assertEquals("write:orders", client.bodies.get(0).get("scope_used"));
+        assertFalse(client.bodies.get(0).containsKey("action_amount"));
+        assertEquals("hello", ((jakarta.servlet.http.HttpServletRequest) chain.getRequest()).getParameter("note"));
     }
 }
