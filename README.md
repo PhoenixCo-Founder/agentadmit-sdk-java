@@ -482,10 +482,12 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
             .withActionMoney((request, body) -> {
                 try {
                     JsonNode p = mapper.readTree(body);
-                    // "50.00", "USD", and an optional "Alex Rivera"
-                    return ActionMoney.of(p.path("amount_text").asText(),
-                        p.path("currency").asText(),
-                        p.hasNonNull("payee_name") ? p.get("payee_name").asText() : null);
+                    // "50.00", "USD", and an optional "Alex Rivera". textValue()
+                    // is null for a number, so a JSON number fails the call
+                    // instead of being rounded into a string.
+                    return ActionMoney.of(p.path("amount_text").textValue(),
+                        p.path("currency").textValue(),
+                        p.path("payee_name").textValue());
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
@@ -505,7 +507,10 @@ public Payment pay(@RequestBody PaymentRequest request) { ... }
   same way. A route whose scope cannot be resolved is outside the set and is
   verified without a digest, summary or money. `forScopes` needs a
   `RequiredScopeResolver` (Spring Boot auto-configuration wires one); without
-  one the filter's constructor throws. An empty set is refused.
+  one the filter's constructor throws. An empty set is refused. If the lookup
+  before dispatch fails and the request still reaches a handler whose
+  `@RequireScope` is in the set, `@RequireScope` answers HTTP 500
+  `server_error` and the handler does not run.
 - Without `forScopes` the options apply on every request with an AgentAdmit
   token, as in 2.0: your providers then return `null` for routes that are not
   payments. The filter reads the raw body and replays it as a stream and a

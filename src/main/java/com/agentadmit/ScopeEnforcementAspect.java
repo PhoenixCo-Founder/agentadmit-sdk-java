@@ -133,6 +133,24 @@ public class ScopeEnforcementAspect {
             return null;
         }
 
+        // 2.1.0: on a forScopes filter, a handler whose scope is in the set
+        // runs only when the filter verified the call with that same scope.
+        // Otherwise the lookup before dispatch failed or found another
+        // handler, and the amount, summary and digest of this call were never
+        // sent: the call is refused, never run on the standing grant alone.
+        Object bodyScopes = request.getAttribute(AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE);
+        if (bodyScopes instanceof java.util.Set<?> set && set.contains(requiredScope)
+                && !requiredScope.equals(request.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE))) {
+            HttpServletResponse response = getCurrentResponse();
+            response.setStatus(500);
+            response.setContentType("application/json;charset=UTF-8");
+            response.getWriter().write(
+                "{\"error\":\"server_error\"," +
+                "\"error_description\":\"The scope of this route was not determined before verification, so the call was refused.\"}"
+            );
+            return null;
+        }
+
         return joinPoint.proceed();
     }
 

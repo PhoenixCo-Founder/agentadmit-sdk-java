@@ -292,6 +292,24 @@ public class AgentAdmitFilter implements Filter {
      */
     public static final String ACTION_MONEY_ERROR_ATTRIBUTE = "agentadmit.actionMoneyError";
 
+    /**
+     * 2.1.0: request attribute holding the scope the filter declared as
+     * {@code scope_used} on the verify call (absent when none was declared).
+     * {@link ScopeEnforcementAspect} compares it with the handler's own scope
+     * on a {@link Options#forScopes(java.util.Set)} filter.
+     */
+    public static final String DECLARED_SCOPE_ATTRIBUTE = "agentadmit.declaredScope";
+
+    /**
+     * 2.1.0: request attribute holding the scope set of a
+     * {@link Options#forScopes(java.util.Set)} filter. When the handler that
+     * runs enforces a scope in this set and the filter did not verify the call
+     * with that same scope (the lookup before dispatch failed or resolved
+     * another handler), {@link ScopeEnforcementAspect} refuses the call: its
+     * amount and summary were never sent.
+     */
+    public static final String ACTION_BODY_SCOPES_ATTRIBUTE = "agentadmit.actionBodyScopes";
+
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
     static final String MONEY_WITHOUT_SCOPE_MESSAGE =
         "This route reports an amount, but the scope it enforces could not be determined.";
@@ -482,6 +500,10 @@ public class AgentAdmitFilter implements Filter {
                         money));
 
                 httpReq.setAttribute("agentadmit.authType", "agent");
+                if (scopeUsed != null) httpReq.setAttribute(DECLARED_SCOPE_ATTRIBUTE, scopeUsed);
+                if (options.bodyScopes() != null) {
+                    httpReq.setAttribute(ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
+                }
                 httpReq.setAttribute("agentadmit.userId", result.userId());
                 httpReq.setAttribute("agentadmit.scopes", result.scopes());
                 httpReq.setAttribute("agentadmit.connectionId", result.connectionId());

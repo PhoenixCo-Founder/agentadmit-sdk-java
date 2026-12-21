@@ -641,4 +641,60 @@ class ActionMoneyTest {
         assertFalse(client.bodies.get(0).containsKey("action_amount"));
         assertEquals("hello", ((jakarta.servlet.http.HttpServletRequest) chain.getRequest()).getParameter("note"));
     }
+
+    private static final Object PROCEEDED = new Object();
+
+    private static org.aspectj.lang.ProceedingJoinPoint proceeding() {
+        return (org.aspectj.lang.ProceedingJoinPoint) java.lang.reflect.Proxy.newProxyInstance(
+            ActionMoneyTest.class.getClassLoader(),
+            new Class<?>[] {org.aspectj.lang.ProceedingJoinPoint.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "proceed" -> PROCEEDED;
+                case "hashCode" -> System.identityHashCode(proxy);
+                case "equals" -> proxy == args[0];
+                case "toString" -> "JoinPoint";
+                default -> null;
+            });
+    }
+
+    /** Runs the filter with forScopes and the given resolver, then the aspect on the payment handler. */
+    private static Object filterThenPaymentHandler(RequiredScopeResolver resolver, MockHttpServletResponse resp,
+                                                   AgentAdmitFilter.Options options) throws Throwable {
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), client, resolver, options)
+            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        assertNotNull(chain.getRequest(), "the filter passes the call on");
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+            new org.springframework.web.context.request.ServletRequestAttributes(
+                (jakarta.servlet.http.HttpServletRequest) chain.getRequest(), resp));
+        try {
+            RequireScope annotation = PaymentsController.class.getMethod("pay").getAnnotation(RequireScope.class);
+            return new ScopeEnforcementAspect().enforceScope(proceeding(), annotation);
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+    }
+
+    @Test
+    void aPaymentHandlerReachedAfterAFailedLookupIsRefusedAtDispatch() throws Throwable {
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        for (RequiredScopeResolver failed : List.<RequiredScopeResolver>of(
+                r -> null, r -> { throw new IllegalStateException("no mapping yet"); }, r -> "write:orders")) {
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            Object result = filterThenPaymentHandler(failed, resp, options);
+            assertNull(result, "the payment handler does not run");
+            assertEquals(500, resp.getStatus());
+            assertEquals("server_error", json(resp).get("error"));
+        }
+        // Resolved to the payment scope: the handler runs.
+        MockHttpServletResponse ok = new MockHttpServletResponse();
+        assertSame(PROCEEDED, filterThenPaymentHandler(r -> "write:payments", ok, options));
+        // Without forScopes the aspect is unchanged (a summary-only filter, an unresolved scope).
+        MockHttpServletResponse plain = new MockHttpServletResponse();
+        assertSame(PROCEEDED, filterThenPaymentHandler(r -> null, plain,
+            AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay")));
+    }
 }
