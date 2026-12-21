@@ -23,6 +23,9 @@ import java.util.Map;
  * @param endpoint        request path the decline is bound to, or {@code null}
  * @param requestDigest   {@code sha256:<hex>} of the request body, or {@code null}
  * @param summary         plain-language description the human declined, or {@code null}
+ * @param amount          2.1.0: the amount the app reported, or {@code null}
+ * @param currency        2.1.0: the currency the app reported, or {@code null}
+ * @param payee           2.1.0: the payee the app reported, or {@code null}
  */
 public record ActionDecline(
     String actionSessionId,
@@ -32,8 +35,30 @@ public record ActionDecline(
     String method,
     String endpoint,
     String requestDigest,
-    String summary
+    String summary,
+    String amount,
+    String currency,
+    String payee
 ) {
+
+    /**
+     * Constructor with the 1.12.0 argument list; the three money members are
+     * {@code null}.
+     *
+     * @param actionSessionId the declined session
+     * @param declinedAt      ISO-8601 instant the user declined
+     * @param holdUntil       ISO-8601 instant until which no new confirmation can be staged
+     * @param scope           the confirm-each-time scope this call exercised
+     * @param method          HTTP method the decline is bound to, or {@code null}
+     * @param endpoint        request path the decline is bound to, or {@code null}
+     * @param requestDigest   {@code sha256:<hex>} of the request body, or {@code null}
+     * @param summary         plain-language description the human declined, or {@code null}
+     */
+    public ActionDecline(String actionSessionId, String declinedAt, String holdUntil, String scope,
+            String method, String endpoint, String requestDigest, String summary) {
+        this(actionSessionId, declinedAt, holdUntil, scope, method, endpoint, requestDigest, summary,
+            null, null, null);
+    }
 
     /**
      * Strictly typed copy of the wire {@code declined} block: the four
@@ -62,7 +87,10 @@ public record ActionDecline(
             map.get("method") instanceof String s ? s : null,
             map.get("endpoint") instanceof String s ? s : null,
             map.get("request_digest") instanceof String s ? s : null,
-            map.get("summary") instanceof String s ? s : null
+            map.get("summary") instanceof String s ? s : null,
+            map.get("amount") instanceof String s ? s : null,
+            map.get("currency") instanceof String s ? s : null,
+            map.get("payee") instanceof String s ? s : null
         );
     }
 
@@ -83,6 +111,9 @@ public record ActionDecline(
         wire.put("endpoint", endpoint);
         wire.put("request_digest", requestDigest);
         wire.put("summary", summary);
+        if (amount != null) wire.put("amount", amount);
+        if (currency != null) wire.put("currency", currency);
+        if (payee != null) wire.put("payee", payee);
         return wire;
     }
 }

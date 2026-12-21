@@ -1,0 +1,351 @@
+package com.agentadmit;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+
+import javax.net.ssl.SSLSession;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Confirm-each-time amount, currency and payee (2.1.0): sent exactly as the
+ * app gives them; a provider that throws fails the call before verify; the
+ * hosted 400 invalid_fields is a typed error (filter: 500, never 401); the
+ * money members ride the confirmation and decline blocks only when strings;
+ * the body is bounded before it is buffered and never passed on in part.
+ */
+class ActionMoneyTest {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final String ACTIVE_BODY =
+        "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"agent_label\":\"Test Agent\"}";
+
+    private static final String CONFIRMATION_BASE =
+        "\"action_session_id\":\"asess_abc\","
+            + "\"action_session_url\":\"https://agentadmit.com/confirm/action/asess_abc\","
+            + "\"expires_at\":\"2026-09-02T18:30:00.000Z\","
+            + "\"scope\":\"write:payments\",\"method\":\"POST\",\"endpoint\":\"/api/payments\","
+            + "\"request_digest\":\"sha256:deadbeef\",\"summary\":\"Pay Alex $50\"";
+
+    private static HttpResponse<String> stub(int status, String body) {
+        HttpHeaders headers = HttpHeaders.of(Map.of(), (a, b) -> true);
+        return new HttpResponse<>() {
+            @Override public int statusCode() { return status; }
+            @Override public HttpRequest request() { return null; }
+            @Override public Optional<HttpResponse<String>> previousResponse() { return Optional.empty(); }
+            @Override public HttpHeaders headers() { return headers; }
+            @Override public String body() { return body; }
+            @Override public Optional<SSLSession> sslSession() { return Optional.empty(); }
+            @Override public URI uri() { return URI.create("https://agentadmit.example/api/v1/verify"); }
+            @Override public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
+        };
+    }
+
+    private static AgentAdmitConfig config() {
+        AgentAdmitConfig c = new AgentAdmitConfig();
+        c.setApiKey("aa_test_dummy");
+        return c;
+    }
+
+    private static class Capturing extends IntrospectionClient {
+        final HttpResponse<String> response;
+        final List<Map<String, Object>> bodies = new ArrayList<>();
+        Capturing(HttpResponse<String> response) { super(config()); this.response = response; }
+        @Override
+        @SuppressWarnings("unchecked")
+        HttpResponse<String> sendIntrospectionRequest(String token, VerifyTelemetry telemetry) {
+            try {
+                bodies.add(MAPPER.readValue(buildVerifyBody(token, telemetry), Map.class));
+            } catch (Exception e) {
+                throw new AgentAdmitException("capture failed", 500);
+            }
+            return response;
+        }
+        @Override void sleepBeforeRetry(long ms) { }
+    }
+
+    private static MockHttpServletRequest post(String body) {
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/payments");
+        req.addHeader("Authorization", "Bearer ag_at_dummy_token");
+        req.setContentType("application/json");
+        if (body != null) req.setContent(body.getBytes(StandardCharsets.UTF_8));
+        return req;
+    }
+
+    private static AgentAdmitFilter filter(Capturing client, AgentAdmitFilter.Options options) {
+        return new AgentAdmitFilter(config(), client, r -> "write:payments", options);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> json(MockHttpServletResponse resp) throws Exception {
+        return MAPPER.readValue(resp.getContentAsString(), Map.class);
+    }
+
+    @Test
+    void moneyIsSentExactlyAsGiven() throws Exception {
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay alex $50")
+            .withActionMoney((r, b) -> ActionMoney.of(" 50.00", "usd", " Alex Rivera "));
+        MockFilterChain chain = new MockFilterChain();
+
+        filter(client, options).doFilter(post("{\"amount\":50}"), new MockHttpServletResponse(), chain);
+
+        assertNotNull(chain.getRequest());
+        Map<String, Object> body = client.bodies.get(0);
+        assertEquals(" 50.00", body.get("action_amount"));
+        assertEquals("usd", body.get("action_currency"));
+        assertEquals(" Alex Rivera ", body.get("action_payee"));
+        assertEquals("Pay alex $50", body.get("action_summary"));
+        assertTrue(body.containsKey("request_digest"));
+    }
+
+    @Test
+    void noPayeeLeavesTheKeyOutAndEmptyPayeeIsSent() throws Exception {
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        filter(client, AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("1.250", "KWD")))
+            .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
+        filter(client, AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("1", "JPY", "")))
+            .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
+        assertFalse(client.bodies.get(0).containsKey("action_payee"));
+        assertEquals("1.250", client.bodies.get(0).get("action_amount"));
+        assertEquals("", client.bodies.get(1).get("action_payee"));
+    }
+
+    @Test
+    void nullMeansNoMoneyAndNoOptionChangesNothing() throws Exception {
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        filter(client, AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> null))
+            .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
+        filter(client, AgentAdmitFilter.Options.defaults())
+            .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
+        for (Map<String, Object> body : client.bodies) {
+            for (String k : List.of("action_amount", "action_currency", "action_payee")) {
+                assertFalse(body.containsKey(k), k);
+            }
+        }
+        assertFalse(client.bodies.get(1).containsKey("request_digest"), "no option: body not read");
+    }
+
+    @Test
+    void aThrowingProviderFailsTheCallBeforeVerify() throws Exception {
+        for (ActionMoney.Provider p : List.<ActionMoney.Provider>of(
+                (r, b) -> { throw new IllegalStateException("secret-token-xyz"); },
+                (r, b) -> ActionMoney.of("", "USD"),
+                (r, b) -> ActionMoney.of("50.00", null),
+                (r, b) -> ActionMoney.of("50.00", "USD", "Al\uD800ex"))) {
+            Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+            MockFilterChain chain = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter(client, AgentAdmitFilter.Options.defaults().withActionMoney(p)).doFilter(post("{}"), resp, chain);
+            assertEquals(500, resp.getStatus());
+            assertEquals("server_error", json(resp).get("error"));
+            assertEquals(AgentAdmitException.ActionMoneyOptionError.MESSAGE, json(resp).get("error_description"));
+            assertFalse(resp.getContentAsString().contains("secret"), "the app's exception text never reaches the agent");
+            assertNull(chain.getRequest(), "the handler does not run");
+            assertTrue(client.bodies.isEmpty(), "verify is not called");
+        }
+    }
+
+    @Test
+    void actionMoneyRefusesWhatJsonCannotCarryAndNeverRepeatsTheValue() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+            () -> new ActionMoney("50.00", "USD", "x\uDC00y"));
+        assertFalse(e.getMessage().contains("x"));
+        assertThrows(IllegalArgumentException.class, () -> new ActionMoney(null, "USD", null));
+        assertThrows(IllegalArgumentException.class, () -> new ActionMoney("1", "", null));
+        assertThrows(IllegalArgumentException.class, () -> new ActionMoney("\uD83D", "USD", null));
+        assertEquals("😀", new ActionMoney("1", "USD", "😀").payee(), "a surrogate pair is fine");
+    }
+
+    @Test
+    void optionErrorKeepsTheAppErrorOffTheCauseChain() {
+        RuntimeException app = new RuntimeException("app");
+        AgentAdmitException.ActionMoneyOptionError e = new AgentAdmitException.ActionMoneyOptionError(app);
+        assertSame(app, e.getAppError());
+        assertNull(e.getCause());
+        assertEquals(500, e.getStatusCode());
+    }
+
+    @Test
+    void hostedInvalidFieldsIsATypedErrorAndAFiveHundredNeverInvalidToken() throws Exception {
+        String rejected = "{\"error\":\"invalid_request\",\"error_description\":\"action_amount must have exactly 2 decimals for USD\",\"invalid_fields\":[\"action_amount\"]}";
+        Capturing client = new Capturing(stub(400, rejected));
+        AgentAdmitException.ActionFieldsRejectedError err = assertThrows(
+            AgentAdmitException.ActionFieldsRejectedError.class,
+            () -> client.verify("ag_at_x", new VerifyTelemetry(null, null, null, false, null, null, null,
+                ActionMoney.of("50", "USD"))));
+        assertEquals(List.of("action_amount"), err.getInvalidFields());
+        assertTrue(err.getDescription().contains("decimals"));
+        assertInstanceOf(AgentAdmitException.class, err, "old catch blocks still catch it");
+
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        filter(new Capturing(stub(400, rejected)),
+            AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("50", "USD")))
+            .doFilter(post("{}"), resp, new MockFilterChain());
+        assertEquals(500, resp.getStatus());
+        assertEquals("server_error", json(resp).get("error"));
+        assertTrue(((String) json(resp).get("error_description")).contains("action_amount"));
+    }
+
+    @Test
+    void anyOther400KeepsTheEarlierPath() {
+        for (String b : List.of(
+                "{\"error\":\"invalid_request\",\"invalid_fields\":[\"action_amount\",3]}",
+                "{\"error\":\"invalid_request\",\"invalid_fields\":\"action_amount\"}",
+                "{\"error\":\"invalid_request\",\"invalid_fields\":[]}",
+                "{\"error\":\"invalid_request\",\"invalid_fields\":[\"token\"]}",
+                "{\"error\":\"other\",\"invalid_fields\":[\"action_amount\"]}",
+                "null", "not json")) {
+            Capturing client = new Capturing(stub(400, b));
+            AgentAdmitException e = assertThrows(AgentAdmitException.class, () -> client.verify("ag_at_x"));
+            assertFalse(e instanceof AgentAdmitException.ActionFieldsRejectedError, b);
+            assertEquals(502, e.getStatusCode(), b);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void confirmationAndDeclineCarryTheMoneyOnlyWhenStrings() throws Exception {
+        String withMoney = "{\"active\":true,\"error\":\"confirmation_required\",\"confirmation\":{"
+            + CONFIRMATION_BASE + ",\"amount\":\"50.00\",\"currency\":\"USD\",\"payee\":\"Alex\"}}";
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        filter(new Capturing(stub(200, withMoney)), AgentAdmitFilter.Options.defaults())
+            .doFilter(post("{}"), resp, new MockFilterChain());
+        Map<String, Object> c = (Map<String, Object>) json(resp).get("confirmation");
+        assertEquals("50.00", c.get("amount"));
+        assertEquals("USD", c.get("currency"));
+        assertEquals("Alex", c.get("payee"));
+
+        String mistyped = "{\"active\":true,\"error\":\"confirmation_required\",\"confirmation\":{"
+            + CONFIRMATION_BASE + ",\"amount\":50,\"currency\":null}}";
+        AgentAdmitException.ConfirmationRequiredDenial d = assertThrows(
+            AgentAdmitException.ConfirmationRequiredDenial.class,
+            () -> new Capturing(stub(200, mistyped)).verify("ag_at_x"));
+        assertNull(d.getConfirmation().amount());
+        assertNull(d.getConfirmation().currency());
+        Map<String, Object> wire = d.getConfirmation().toWireMap();
+        assertFalse(wire.containsKey("amount"));
+        assertFalse(wire.containsKey("currency"));
+        assertFalse(wire.containsKey("payee"));
+        assertEquals(MAPPER.readValue("{" + CONFIRMATION_BASE + "}", Map.class), wire,
+            "a block without money is what it was before");
+
+        String declined = "{\"active\":true,\"error\":\"confirmation_declined\",\"declined\":{"
+            + "\"action_session_id\":\"asess_abc\",\"declined_at\":\"t\",\"hold_until\":\"u\",\"scope\":\"write:payments\","
+            + "\"amount\":\"50.00\",\"currency\":\"USD\",\"payee\":7}}";
+        AgentAdmitException.ConfirmationDeclinedDenial dd = assertThrows(
+            AgentAdmitException.ConfirmationDeclinedDenial.class,
+            () -> new Capturing(stub(200, declined)).verify("ag_at_x"));
+        assertEquals("50.00", dd.getDeclined().amount());
+        assertNull(dd.getDeclined().payee());
+        assertFalse(dd.getDeclined().toWireMap().containsKey("payee"));
+    }
+
+    @Test
+    void aBodyOverTheLimitIsRefusedBeforeVerify() throws Exception {
+        for (AgentAdmitFilter.Options o : List.of(
+                AgentAdmitFilter.Options.withActionSummary((r, b) -> "s").withMaxBodyBytes(4),
+                AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("1", "USD")).withMaxBodyBytes(4))) {
+            Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+            filter(client, o).doFilter(post("12345"), resp, chain);
+            assertEquals(413, resp.getStatus());
+            assertEquals("request_too_large", json(resp).get("error"));
+            assertTrue(client.bodies.isEmpty());
+            assertNull(chain.getRequest());
+        }
+        Capturing ok = new Capturing(stub(200, ACTIVE_BODY));
+        filter(ok, AgentAdmitFilter.Options.withActionSummary((r, b) -> "s").withMaxBodyBytes(4))
+            .doFilter(post("1234"), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(1, ok.bodies.size(), "a body at the limit passes");
+        assertEquals(AgentAdmitFilter.DEFAULT_MAX_ACTION_BODY_BYTES,
+            AgentAdmitFilter.Options.defaults().maxBodyBytes());
+    }
+
+    /** A request whose Content-Length says more than the stream holds (cut short, or read earlier). */
+    private static MockHttpServletRequest shortPost() {
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/payments") {
+            @Override public long getContentLengthLong() { return 10; }
+            @Override public int getContentLength() { return 10; }
+        };
+        req.addHeader("Authorization", "Bearer ag_at_dummy_token");
+        req.setContentType("application/json");
+        req.setContent("{}".getBytes(StandardCharsets.UTF_8));
+        return req;
+    }
+
+    @Test
+    void aShortBodyFailsLocallyNeverAPrefix() throws Exception {
+        MockHttpServletRequest shortSummary = shortPost();
+        Capturing c1 = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletResponse r1 = new MockHttpServletResponse();
+        filter(c1, AgentAdmitFilter.Options.withActionSummary((r, b) -> "s")).doFilter(shortSummary, r1, new MockFilterChain());
+        assertEquals(400, r1.getStatus());
+        assertEquals("invalid_request", json(r1).get("error"));
+        assertTrue(c1.bodies.isEmpty());
+
+        MockHttpServletRequest shortMoney = shortPost();
+        Capturing c2 = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletResponse r2 = new MockHttpServletResponse();
+        filter(c2, AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> ActionMoney.of("1", "USD")))
+            .doFilter(shortMoney, r2, new MockFilterChain());
+        assertEquals(500, r2.getStatus());
+        assertEquals("server_error", json(r2).get("error"));
+        assertTrue(c2.bodies.isEmpty());
+
+        // A stream already taken through getReader() by an earlier filter.
+        MockHttpServletRequest readEarlier = post("{}");
+        readEarlier.getReader();
+        Capturing c3 = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletResponse r3 = new MockHttpServletResponse();
+        filter(c3, AgentAdmitFilter.Options.withActionSummary((r, b) -> "s")).doFilter(readEarlier, r3, new MockFilterChain());
+        assertEquals(400, r3.getStatus());
+        assertTrue(c3.bodies.isEmpty());
+    }
+
+    @Test
+    void aDeclaredLengthOverTheLimitIsRefusedUnread() throws Exception {
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/payments") {
+            @Override public long getContentLengthLong() { return 1L << 40; }
+            @Override public jakarta.servlet.ServletInputStream getInputStream() {
+                throw new AssertionError("the body must not be read");
+            }
+        };
+        req.addHeader("Authorization", "Bearer ag_at_dummy_token");
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        filter(client, AgentAdmitFilter.Options.withActionSummary((r, b) -> "s")).doFilter(req, resp, new MockFilterChain());
+        assertEquals(413, resp.getStatus());
+        assertTrue(client.bodies.isEmpty());
+    }
+
+    @Test
+    void eachCallbackGetsItsOwnCopyOfTheBody() throws Exception {
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        byte[][] seen = new byte[1][];
+        AgentAdmitFilter.Options o = AgentAdmitFilter.Options.withActionSummary((r, b) -> { seen[0] = b; return "s"; })
+            .withActionMoney((r, b) -> { java.util.Arrays.fill(b, (byte) 'x'); return ActionMoney.of("1", "USD"); });
+        MockFilterChain chain = new MockFilterChain();
+        filter(client, o).doFilter(post("{\"a\":1}"), new MockHttpServletResponse(), chain);
+        assertEquals("{\"a\":1}", new String(seen[0], StandardCharsets.UTF_8));
+        assertEquals(VerifyTelemetry.requestDigestFor("{\"a\":1}".getBytes(StandardCharsets.UTF_8)),
+            client.bodies.get(0).get("request_digest"));
+        assertEquals("{\"a\":1}", new String(chain.getRequest().getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+    }
+}

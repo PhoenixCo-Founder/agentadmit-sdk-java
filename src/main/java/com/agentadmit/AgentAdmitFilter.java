@@ -101,7 +101,62 @@ public class AgentAdmitFilter implements Filter {
      *        never reported, and reporting failures are logged without
      *        replacing the app response.
      */
-    public record Options(ActionSummary actionSummary, boolean reportOutcomeAfterResponse) {
+    public record Options(ActionSummary actionSummary, boolean reportOutcomeAfterResponse,
+                          ActionMoney.Provider actionMoney, long maxBodyBytes) {
+
+        /**
+         * Canonical constructor; a {@code maxBodyBytes} of zero or less means
+         * {@link AgentAdmitFilter#DEFAULT_MAX_ACTION_BODY_BYTES}, and a value
+         * above {@link AgentAdmitFilter#MAX_SETTABLE_BODY_BYTES} is capped there
+         * (a Java byte array cannot hold more).
+         *
+         * @param actionSummary              describes the action for the human, or {@code null}
+         * @param reportOutcomeAfterResponse report the observed outcome after the response
+         * @param actionMoney                2.1.0: reads the amount, currency and payee of
+         *                                   this action, or {@code null} for none
+         * @param maxBodyBytes               2.1.0: the largest request body the filter
+         *                                   buffers on a route with a summary or money option
+         */
+        public Options {
+            if (maxBodyBytes <= 0) maxBodyBytes = DEFAULT_MAX_ACTION_BODY_BYTES;
+            if (maxBodyBytes > MAX_SETTABLE_BODY_BYTES) maxBodyBytes = MAX_SETTABLE_BODY_BYTES;
+        }
+
+        /**
+         * Constructor with the 1.13.0 argument list: no money option, the
+         * default body limit.
+         *
+         * @param actionSummary              describes the action for the human
+         * @param reportOutcomeAfterResponse report the observed outcome after the response
+         */
+        public Options(ActionSummary actionSummary, boolean reportOutcomeAfterResponse) {
+            this(actionSummary, reportOutcomeAfterResponse, null, 0);
+        }
+
+        /**
+         * 2.1.0: these options plus the money of this action, sent as
+         * {@code action_amount}, {@code action_currency} and
+         * {@code action_payee} on the verify call, exactly as the provider
+         * gives them.
+         *
+         * @param provider reads the money of the request, or {@code null} for none
+         * @return a copy carrying the provider
+         */
+        public Options withActionMoney(ActionMoney.Provider provider) {
+            return new Options(actionSummary, reportOutcomeAfterResponse, provider, maxBodyBytes);
+        }
+
+        /**
+         * 2.1.0: these options with another body limit for routes with a
+         * summary or money option.
+         *
+         * @param bytes the largest request body buffered; zero or less = the default
+         * @return a copy carrying the limit
+         */
+        public Options withMaxBodyBytes(long bytes) {
+            return new Options(actionSummary, reportOutcomeAfterResponse, actionMoney, bytes);
+        }
+
         /**
          * Backward-compatible constructor for callers that only configure an
          * action summary.
@@ -117,7 +172,7 @@ public class AgentAdmitFilter implements Filter {
          * @return default options
          */
         public static Options defaults() {
-            return new Options(null, false);
+            return new Options(null, false, null, 0);
         }
 
         /**
@@ -151,6 +206,22 @@ public class AgentAdmitFilter implements Filter {
             return new Options(actionSummary, true);
         }
     }
+
+    /**
+     * 2.1.0: the largest request body (10 MiB) the filter buffers on a route
+     * with a summary or money option, unless
+     * {@link Options#withMaxBodyBytes(long)} says otherwise. The same number
+     * as the Go SDK, which took it from Go's net/http cap on a URL-encoded
+     * form body. A larger body is answered 413 {@code request_too_large}
+     * before it is read.
+     */
+    public static final long DEFAULT_MAX_ACTION_BODY_BYTES = 10L << 20;
+
+    /** The largest limit that can be set: a Java byte array holds a little under 2 GiB. */
+    public static final long MAX_SETTABLE_BODY_BYTES = Integer.MAX_VALUE - 16L;
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON =
+        new com.fasterxml.jackson.databind.ObjectMapper();
 
     private final AgentAdmitConfig config;
     private final IntrospectionClient introspectionClient;
@@ -237,17 +308,47 @@ public class AgentAdmitFilter implements Filter {
             // summary, cache the body BEFORE reading it so the digest and the
             // downstream controller both see the same bytes. The wrapper is
             // what continues down the chain.
+            //
+            // 2.1.0: the body is bounded BEFORE it is buffered, and a body
+            // that cannot be read whole fails the call locally: a digest of a
+            // prefix, or money read from one, is never sent.
             byte[] body = null;
-            if (options.actionSummary() != null) {
+            if (options.actionSummary() != null || options.actionMoney() != null) {
                 try {
-                    CachedBodyHttpServletRequest cached = new CachedBodyHttpServletRequest(httpReq);
+                    CachedBodyHttpServletRequest cached =
+                        new CachedBodyHttpServletRequest(httpReq, options.maxBodyBytes());
                     httpReq = cached;
                     request = cached;
                     body = cached.cachedBody();
-                } catch (IOException e) {
-                    // Telemetry must never break the call: verify without the
-                    // digest and let the body reach the handler untouched.
-                    logger.debug("AgentAdmit: request body unavailable for digest; omitting", e);
+                } catch (CachedBodyHttpServletRequest.BodyTooLargeException e) {
+                    writeError((HttpServletResponse) response, 413, "request_too_large",
+                        "The request body is larger than this route accepts.");
+                    return;
+                } catch (IOException | RuntimeException e) {
+                    logger.debug("AgentAdmit: request body could not be read: {}", e.getClass().getName());
+                    if (options.actionMoney() != null) {
+                        writeError((HttpServletResponse) response, 500, "server_error",
+                            AgentAdmitException.ActionMoneyOptionError.MESSAGE);
+                    } else {
+                        writeError((HttpServletResponse) response, 400, "invalid_request",
+                            "The request body could not be read.");
+                    }
+                    return;
+                }
+            }
+
+            // 2.1.0: the money of this action. A provider that throws fails
+            // the call before verify; null means this request moves none.
+            ActionMoney money = null;
+            if (options.actionMoney() != null) {
+                try {
+                    money = options.actionMoney().money(httpReq, body.clone());
+                } catch (RuntimeException e) {
+                    logger.warn("AgentAdmit: action money provider failed ({}); call refused",
+                        e.getClass().getName());
+                    writeError((HttpServletResponse) response, 500, "server_error",
+                        AgentAdmitException.ActionMoneyOptionError.MESSAGE);
+                    return;
                 }
             }
 
@@ -261,7 +362,8 @@ public class AgentAdmitFilter implements Filter {
                         httpReq,
                         resolveScopeUsed(httpReq),
                         VerifyTelemetry.requestDigestFor(body),
-                        describeAction(httpReq, body)));
+                        describeAction(httpReq, body),
+                        money));
 
                 httpReq.setAttribute("agentadmit.authType", "agent");
                 httpReq.setAttribute("agentadmit.userId", result.userId());
@@ -298,6 +400,11 @@ public class AgentAdmitFilter implements Filter {
                 httpResp.setContentType("application/json");
                 httpResp.getWriter().write(e.getResponseBody());
                 return;
+            } catch (AgentAdmitException.ActionFieldsRejectedError e) {
+                // 2.1.0: the hosted service refused the app's own amount,
+                // currency or payee: the app's bug, not the agent's token.
+                writeError((HttpServletResponse) response, 500, "server_error", e.getMessage());
+                return;
             } catch (AgentAdmitException e) {
                 HttpServletResponse httpResp = (HttpServletResponse) response;
                 httpResp.setStatus(e.getStatusCode());
@@ -330,11 +437,21 @@ public class AgentAdmitFilter implements Filter {
         ActionSummary summary = options.actionSummary();
         if (summary == null) return null;
         try {
-            return summary.describe(request, body == null ? new byte[0] : body);
+            return summary.describe(request, body == null ? new byte[0] : body.clone());
         } catch (RuntimeException e) {
             logger.debug("AgentAdmit: action summary failed; omitting from telemetry", e);
             return null;
         }
+    }
+
+    private static void writeError(HttpServletResponse response, int status, String error, String description)
+            throws IOException {
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("error", error);
+        out.put("error_description", description);
+        response.setStatus(status);
+        response.setContentType("application/json");
+        response.getWriter().write(JSON.writeValueAsString(out));
     }
 
     /**

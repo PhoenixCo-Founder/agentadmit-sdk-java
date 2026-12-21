@@ -39,6 +39,10 @@ import java.util.Map;
  *                         {@code Boolean.FALSE} when a passkey is on file;
  *                         {@code null} when the hosted service did not state it
  *                         (anything other than a JSON boolean reads as {@code null})
+ * @param amount           2.1.0: the amount the app reported for this action, or
+ *                         {@code null} (kept only when the hosted block has a JSON string)
+ * @param currency         2.1.0: the currency the app reported, or {@code null}
+ * @param payee            2.1.0: the payee the app reported, or {@code null}
  */
 public record ActionConfirmation(
     String actionSessionId,
@@ -49,8 +53,32 @@ public record ActionConfirmation(
     String endpoint,
     String requestDigest,
     String summary,
-    Boolean enrollmentRequired
+    Boolean enrollmentRequired,
+    String amount,
+    String currency,
+    String payee
 ) {
+
+    /**
+     * Constructor with the 1.15.0 argument list; the three money members are
+     * {@code null}.
+     *
+     * @param actionSessionId  single-use id the agent presents on its retry
+     * @param actionSessionUrl hosted confirmation page for the human
+     * @param expiresAt        ISO-8601 expiry of the staged ceremony
+     * @param scope            the confirm-each-time scope this call exercises
+     * @param method           HTTP method the confirmation is bound to, or {@code null}
+     * @param endpoint         request path the confirmation is bound to, or {@code null}
+     * @param requestDigest    {@code sha256:<hex>} of the request body, or {@code null}
+     * @param summary          plain-language description shown to the human, or {@code null}
+     * @param enrollmentRequired whether a passkey enrollment is needed, or {@code null}
+     */
+    public ActionConfirmation(String actionSessionId, String actionSessionUrl, String expiresAt,
+            String scope, String method, String endpoint, String requestDigest, String summary,
+            Boolean enrollmentRequired) {
+        this(actionSessionId, actionSessionUrl, expiresAt, scope, method, endpoint, requestDigest,
+            summary, enrollmentRequired, null, null, null);
+    }
 
     /**
      * Backward-compatible constructor with the 1.11.0 argument list;
@@ -104,7 +132,10 @@ public record ActionConfirmation(
             map.get("request_digest") instanceof String s ? s : null,
             map.get("summary") instanceof String s ? s : null,
             // Strict: only a JSON boolean is kept, never coerced.
-            map.get("enrollment_required") instanceof Boolean b ? b : null
+            map.get("enrollment_required") instanceof Boolean b ? b : null,
+            map.get("amount") instanceof String s ? s : null,
+            map.get("currency") instanceof String s ? s : null,
+            map.get("payee") instanceof String s ? s : null
         );
     }
 
@@ -127,6 +158,11 @@ public record ActionConfirmation(
         wire.put("endpoint", endpoint);
         wire.put("request_digest", requestDigest);
         wire.put("summary", summary);
+        // 2.1.0: only when the hosted block had them, so the body of an
+        // action without money is what it was before.
+        if (amount != null) wire.put("amount", amount);
+        if (currency != null) wire.put("currency", currency);
+        if (payee != null) wire.put("payee", payee);
         return wire;
     }
 

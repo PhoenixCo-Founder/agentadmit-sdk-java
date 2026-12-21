@@ -456,6 +456,96 @@ Notes:
 - Pointing `agentadmit.api-url` at a staging service or local rig now derives
   the verify URL too, unless you set `agentadmit.verify-url` explicitly.
 
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the filter the amount, its
+currency and the payee with `withActionMoney`, next to the action summary. The
+SDK sends them as `action_amount`, `action_currency` and `action_payee` on the
+verify call. The hosted page shows them in a block of their own above your
+summary, under the caption "Amount and payee as reported by {your app}.", and
+the amount, currency and payee the person approved are part of what their
+passkey signs. A call that is not a payment returns `null`, and no money
+fields are sent for it; the body limit and read checks below are new in 2.1.0
+on every filter with an action summary or an action money option.
+
+```java
+@Bean
+AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
+                                IntrospectionClient introspectionClient,
+                                RequiredScopeResolver scopeResolver,
+                                ObjectMapper mapper) {
+    return new AgentAdmitFilter(config, introspectionClient, scopeResolver,
+        AgentAdmitFilter.Options.withActionSummary((request, body) -> "Pay invoice 1042")
+            .withActionMoney((request, body) -> {
+                try {
+                    JsonNode p = mapper.readTree(body);
+                    // "50.00", "USD", and an optional "Alex Rivera"
+                    return ActionMoney.of(p.path("amount_text").asText(),
+                        p.path("currency").asText(),
+                        p.hasNonNull("payee_name") ? p.get("payee_name").asText() : null);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }));
+}
+```
+
+- Each value is a string in one accepted form, and the SDK sends it exactly
+  as you give it: nothing is trimmed, re-cased, rounded or converted. The
+  currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
+  exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
+  `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
+  Pass `null` as the payee when there is none. The App Owner Guide ("Amount,
+  currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400
+  `invalid_fields`. `IntrospectionClient.verify` throws
+  `AgentAdmitException.ActionFieldsRejectedError` (`getInvalidFields()`,
+  `getDescription()`; it is an `AgentAdmitException`, so existing catch blocks
+  still catch it), and the filter answers the agent with HTTP 500
+  `server_error` naming the field: it is your app's value, not the agent's
+  token.
+- Return `null` for an action without money. An exception from your provider,
+  including the `IllegalArgumentException` that `ActionMoney` throws for a
+  `null` or empty amount or currency or a string holding a lone surrogate, or
+  a body the SDK could not read, fails the call: the filter answers HTTP 500
+  `server_error` with a fixed sentence, nothing is sent to verify and your
+  handler does not run. Unlike a summary, the money is not left out silently.
+  The log line names the exception class only, not its message.
+- The filter reads the request body once (replayed for your controller) and
+  sends its `sha256:` digest, as the action summary does. Each callback gets
+  its own copy of the body bytes, so nothing a callback does to them changes
+  the digest or what your controller reads.
+- On a filter with an action summary or an action money option the SDK reads
+  the body before the agent's token is checked (its digest goes on the verify
+  call), so on a request that carries an AgentAdmit token it accepts a body of
+  at most `maxBodyBytes` (default `DEFAULT_MAX_ACTION_BODY_BYTES`, 10 MiB, the
+  same limit as the Go SDK; it reads one byte more to tell a longer body). A
+  request without an AgentAdmit token passes through unread and unlimited, as
+  before. A larger body, or a `Content-Length` that declares one, is refused
+  before it is buffered: the filter answers HTTP 413 `request_too_large`, no
+  callback is called and your controller does not run. This limit is new in
+  2.1.0 and applies to summary-only filters too; use
+  `.withMaxBodyBytes(bytes)` on a filter whose routes take larger bodies.
+- A body that cannot be read in full on such a filter (a dropped connection,
+  a body shorter than its `Content-Length`, or a stream a filter ahead of this
+  one already read) is not passed on as if it were whole: with only a summary
+  it is HTTP 400 `invalid_request`, with a money option it is the HTTP 500
+  above. Nothing is sent to verify and your controller does not run. Register
+  this filter ahead of anything that reads the body: a body read earlier and
+  of unknown length cannot be told from an empty one.
+- Direct callers pass the money on
+  `VerifyTelemetry.forRequest(request, scope, digest, summary, money)` or the
+  eight-argument `VerifyTelemetry` constructor.
+- On the retry, give the same three values: a retry whose values differ is
+  refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks (`amount()`, `currency()`,
+  `payee()` on `ActionConfirmation` and `ActionDecline`) carry the three
+  members when the action has them, and are unchanged when it has none.
+- **The amount is the one you report.** AgentAdmit does not see the request
+  itself, and the fields decide nothing: whether a call needs a confirmation
+  is still the mark on the scope, and AgentAdmit sets no limit on the amount.
+  Build the values from the same payload you are about to charge.
+
 ### Confirm each time: when the user has no passkey yet
 
 A confirmation link handed to an agent can only ask a passkey that is
@@ -579,7 +669,7 @@ The AgentAdmit Java SDK runs server-side and does not interact with app stores o
 - Manages connection lifecycle (create, revoke) via the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers)  --  each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own  --  each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a filter has an action summary or an action money option) and the values your app chooses to give it: the action summary text (trimmed and cut to 200 characters) and the action money amount, currency and payee (sent unchanged), both of which can name a person
 - Does not perform passive background telemetry or analytics  --  network calls occur only during active token validation
 - Does not maintain its own persistent storage -- connection state and audit log are managed by the AgentAdmit hosted service
 

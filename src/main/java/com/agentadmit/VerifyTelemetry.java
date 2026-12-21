@@ -43,6 +43,8 @@ import jakarta.servlet.http.HttpServletRequest;
  * @param actionAttestationId the agent's confirm-each-time attestation id, or {@code null}
  * @param requestDigest {@code sha256:} digest of the request body, or {@code null}
  * @param actionSummary the app's description of this action for the human, or {@code null}
+ * @param actionMoney the amount, currency and payee of this action (2.1.0), or {@code null};
+ *        sent exactly as given, never normalized
  */
 public record VerifyTelemetry(
     String scopeUsed,
@@ -51,7 +53,8 @@ public record VerifyTelemetry(
     boolean consentFirst,
     String actionAttestationId,
     String requestDigest,
-    String actionSummary
+    String actionSummary,
+    ActionMoney actionMoney
 ) {
 
     /** Hosted cap on {@code scope_used} length. */
@@ -90,6 +93,23 @@ public record VerifyTelemetry(
         actionAttestationId = truncate(trimToNull(actionAttestationId), MAX_ACTION_ATTESTATION_ID_LENGTH);
         requestDigest = truncate(trimToNull(requestDigest), MAX_REQUEST_DIGEST_LENGTH);
         actionSummary = truncate(trimToNull(actionSummary), MAX_ACTION_SUMMARY_LENGTH);
+    }
+
+    /**
+     * Constructor with the 1.11.0 argument list; {@code actionMoney} is
+     * {@code null} (no money fields sent).
+     *
+     * @param scopeUsed the single scope being enforced for this call, or {@code null}
+     * @param endpoint  the inbound request path, or {@code null}
+     * @param method    the HTTP method, or {@code null}
+     * @param consentFirst resolve caller-class consent before hosted scope evaluation
+     * @param actionAttestationId the agent's confirm-each-time attestation id, or {@code null}
+     * @param requestDigest {@code sha256:} digest of the request body, or {@code null}
+     * @param actionSummary the app's description of this action for the human, or {@code null}
+     */
+    public VerifyTelemetry(String scopeUsed, String endpoint, String method, boolean consentFirst,
+                           String actionAttestationId, String requestDigest, String actionSummary) {
+        this(scopeUsed, endpoint, method, consentFirst, actionAttestationId, requestDigest, actionSummary, null);
     }
 
     /**
@@ -158,11 +178,29 @@ public record VerifyTelemetry(
      */
     public static VerifyTelemetry forRequest(HttpServletRequest request, String scopeUsed,
                                              String requestDigest, String actionSummary) {
+        return forRequest(request, scopeUsed, requestDigest, actionSummary, null);
+    }
+
+    /**
+     * Build telemetry for a confirm-each-time route that moves money (2.1.0):
+     * everything {@link #forRequest(HttpServletRequest, String, String, String)}
+     * declares, plus the amount, currency and payee, sent exactly as given.
+     *
+     * @param request       the inbound request, or {@code null}
+     * @param scopeUsed     the single scope being enforced for this call, or {@code null}
+     * @param requestDigest {@code sha256:<hex>} of the raw request body, or {@code null}
+     * @param actionSummary the app's plain-language description of this action, or {@code null}
+     * @param actionMoney   the money of this action, or {@code null} for none
+     * @return normalized telemetry (the money is never normalized)
+     */
+    public static VerifyTelemetry forRequest(HttpServletRequest request, String scopeUsed,
+                                             String requestDigest, String actionSummary,
+                                             ActionMoney actionMoney) {
         if (request == null) {
-            return new VerifyTelemetry(scopeUsed, null, null, false, null, requestDigest, actionSummary);
+            return new VerifyTelemetry(scopeUsed, null, null, false, null, requestDigest, actionSummary, actionMoney);
         }
         return new VerifyTelemetry(scopeUsed, request.getRequestURI(), request.getMethod(), false,
-            actionAttestationId(request), requestDigest, actionSummary);
+            actionAttestationId(request), requestDigest, actionSummary, actionMoney);
     }
 
     /**

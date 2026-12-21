@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (2.1.0)
+
+- Confirm each time: amount, currency and payee. `AgentAdmitFilter.Options.withActionMoney(ActionMoney.Provider)` sends `action_amount`, `action_currency` and `action_payee` on the verify call exactly as given; a provider that throws fails the call with HTTP 500 `server_error` before verify; the hosted 400 with `invalid_fields` naming action fields is `AgentAdmitException.ActionFieldsRejectedError` (filter: 500 `server_error`, was 401); `ActionConfirmation` and `ActionDecline` carry `amount`, `currency`, `payee` when the hosted block has them as strings.
+- On a filter with an action summary or an action money option, the request body is bounded before it is buffered (`Options.withMaxBodyBytes`, default 10 MiB): a larger body is HTTP 413 `request_too_large`; a body that cannot be read in full is HTTP 400 `invalid_request` (summary only) or HTTP 500 (money), never passed on in part. This applies to summary-only filters too.
+
 ## 2.0.0 (2026-12)
 
 **Breaking: Spring is now an optional dependency.** See README "Upgrading from 1.x".

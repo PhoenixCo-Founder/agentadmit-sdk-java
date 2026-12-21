@@ -167,6 +167,14 @@ public class IntrospectionClient {
                     throw new AgentAdmitException(desc, 401);
                 }
 
+                if (status == 400) {
+                    // 2.1.0: a 400 that names only action fields is the app's
+                    // own value refused by the hosted service, not the
+                    // agent's token: a typed error, never invalid_token.
+                    AgentAdmitException.ActionFieldsRejectedError rejected = parseActionFieldsRejected(response.body());
+                    if (rejected != null) throw rejected;
+                }
+
                 if (status < 200 || status > 299) {
                     throw new AgentAdmitException("Verification service returned " + status, 502);
                 }
@@ -503,6 +511,34 @@ public class IntrospectionClient {
         return new AgentAdmitException.ActiveErrorDenial(message, errorCode, json);
     }
 
+    /** Field names the hosted verify route can list in {@code invalid_fields} for an action field. */
+    private static final java.util.Set<String> ACTION_FIELD_NAMES = java.util.Set.of(
+        "action_amount", "action_currency", "action_payee", "amount", "currency", "payee");
+
+    /**
+     * The typed error for a hosted 400 body
+     * {@code {"error":"invalid_request","invalid_fields":[...]}} whose list is
+     * non-empty and names only action fields, or {@code null}.
+     */
+    @SuppressWarnings("unchecked")
+    private AgentAdmitException.ActionFieldsRejectedError parseActionFieldsRejected(String responseBody) {
+        Map<String, Object> data;
+        try {
+            data = responseBody == null ? null : objectMapper.readValue(responseBody, Map.class);
+        } catch (Exception e) {
+            return null;
+        }
+        if (data == null || !"invalid_request".equals(data.get("error"))) return null;
+        if (!(data.get("invalid_fields") instanceof List<?> list) || list.isEmpty()) return null;
+        List<String> names = new java.util.ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof String name) || !ACTION_FIELD_NAMES.contains(name)) return null;
+            names.add(name);
+        }
+        String description = data.get("error_description") instanceof String d ? d : null;
+        return new AgentAdmitException.ActionFieldsRejectedError(List.copyOf(names), description);
+    }
+
     /**
      * Serialize the verify request body: {@code token} plus any known
      * per-call audit telemetry. Telemetry fields that are unknown
@@ -527,6 +563,13 @@ public class IntrospectionClient {
             }
             if (telemetry.requestDigest() != null) body.put("request_digest", telemetry.requestDigest());
             if (telemetry.actionSummary() != null) body.put("action_summary", telemetry.actionSummary());
+            // 2.1.0: the money of this action, exactly as the app gave it.
+            ActionMoney money = telemetry.actionMoney();
+            if (money != null) {
+                body.put("action_amount", money.amount());
+                body.put("action_currency", money.currency());
+                if (money.payee() != null) body.put("action_payee", money.payee());
+            }
         }
         return objectMapper.writeValueAsString(body);
     }
