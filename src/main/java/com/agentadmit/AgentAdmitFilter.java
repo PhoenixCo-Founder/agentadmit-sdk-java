@@ -149,6 +149,10 @@ public class AgentAdmitFilter implements Filter {
                 }
                 for (String scope : bodyScopes) {
                     if (scope.isBlank()) throw new IllegalArgumentException("bodyScopes holds a blank scope");
+                    if (scope.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH) {
+                        throw new IllegalArgumentException("bodyScopes holds a scope longer than "
+                            + VerifyTelemetry.MAX_SCOPE_USED_LENGTH + " characters");
+                    }
                 }
             }
         }
@@ -407,6 +411,9 @@ public class AgentAdmitFilter implements Filter {
 
         HttpServletRequest httpReq = (HttpServletRequest) request;
         String auth = httpReq.getHeader("Authorization");
+        // 2.1.0: this invocation's own audit row, kept locally so a forward
+        // through the filter again never reports against another pass's row.
+        String ownAuditRowId = null;
 
         // RFC 7235: auth-scheme is case-insensitive, so match "bearer" in any
         // casing. The ag_at_ token prefix that follows remains case-sensitive.
@@ -499,19 +506,22 @@ public class AgentAdmitFilter implements Filter {
                 // resolver can determine it before dispatch), the request path
                 // (query string stripped), and the method on the verify call.
                 // The agent's attestation header rides along whenever present.
-                IntrospectionClient.IntrospectionResult result =
-                    introspectionClient.verify(token, VerifyTelemetry.forRequest(
+                VerifyTelemetry telemetry = VerifyTelemetry.forRequest(
                         httpReq,
                         scopeUsed,
                         VerifyTelemetry.requestDigestFor(body),
                         bodyRoute ? describeAction(httpReq, body) : null,
-                        money));
+                        money);
+                IntrospectionClient.IntrospectionResult result =
+                    introspectionClient.verify(token, telemetry);
 
                 httpReq.setAttribute("agentadmit.authType", "agent");
                 // Written (or removed) on EVERY verify, so a second pass of the
                 // filter over the same request (a forward) never leaves the
                 // scope of an earlier verification behind.
-                setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE, scopeUsed);
+                // The scope as SENT (normalized by VerifyTelemetry), never the
+                // raw resolver value.
+                setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE, telemetry.scopeUsed());
                 setOrRemove(httpReq, ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
                 setOrRemove(httpReq, ACTION_MONEY_SENT_ATTRIBUTE, money != null ? Boolean.TRUE : null);
                 httpReq.setAttribute("agentadmit.userId", result.userId());
@@ -519,18 +529,14 @@ public class AgentAdmitFilter implements Filter {
                 httpReq.setAttribute("agentadmit.connectionId", result.connectionId());
                 httpReq.setAttribute("agentadmit.agentLabel", result.agentLabel());
                 httpReq.setAttribute("agentadmit.presence", result.presence());
-                if (result.actionConfirmation() != null) {
-                    httpReq.setAttribute("agentadmit.actionConfirmation", result.actionConfirmation());
-                }
-                if (result.auditRowId() != null) {
-                    httpReq.setAttribute("agentadmit.auditRowId", result.auditRowId());
-                }
-                if (result.designatedAgent() != null) {
-                    httpReq.setAttribute("agentadmit.designatedAgent", result.designatedAgent());
-                }
-                if (result.agentReported() != null) {
-                    httpReq.setAttribute("agentadmit.agentReported", result.agentReported());
-                }
+                // 2.1.0: written or removed on every verify, so a second pass
+                // over the same request never keeps an earlier pass's
+                // confirmation, audit row or agent fields.
+                setOrRemove(httpReq, "agentadmit.actionConfirmation", result.actionConfirmation());
+                setOrRemove(httpReq, "agentadmit.auditRowId", result.auditRowId());
+                setOrRemove(httpReq, "agentadmit.designatedAgent", result.designatedAgent());
+                setOrRemove(httpReq, "agentadmit.agentReported", result.agentReported());
+                ownAuditRowId = result.auditRowId();
 
                 logger.debug("AgentAdmit: validated agent token for user={} scopes={}", 
                     result.userId(), result.scopes());
@@ -570,7 +576,7 @@ public class AgentAdmitFilter implements Filter {
         if (options.reportOutcomeAfterResponse()
                 && response instanceof HttpServletResponse httpResp
                 && request instanceof HttpServletRequest postReq) {
-            reportAutomaticOutcome(postReq, httpResp);
+            reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
         }
     }
 
@@ -628,10 +634,9 @@ public class AgentAdmitFilter implements Filter {
      * after {@code chain.doFilter} returns normally; exceptions or missing
      * status codes mean there is no observed app response to report.
      */
-    private void reportAutomaticOutcome(HttpServletRequest request, HttpServletResponse response) {
-        Object authType = request.getAttribute("agentadmit.authType");
-        Object auditRow = request.getAttribute("agentadmit.auditRowId");
-        if (!"agent".equals(authType) || !(auditRow instanceof String rowId) || rowId.isBlank()) {
+    private void reportAutomaticOutcome(HttpServletRequest request, HttpServletResponse response,
+                                        String rowId) {
+        if (rowId == null || rowId.isBlank()) {
             return;
         }
         IntrospectionClient.StatusClass statusClass =

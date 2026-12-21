@@ -471,6 +471,10 @@ body, the form parameters and the callbacks alone. The body limit and read
 checks below are new in 2.1.0 on every filter with an action summary or an
 action money option.
 
+This bean replaces the summary-only filter above: register one verifying
+filter per route, or both filters verify the same call and the first can use
+up the confirmation before the second sees it.
+
 ```java
 @Bean
 AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,

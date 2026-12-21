@@ -741,4 +741,38 @@ class ActionMoneyTest {
             org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
         }
     }
+
+    @Test
+    void aSecondPassKeepsNoConfirmationOrAuditRowOfTheFirst() throws Throwable {
+        String consumed = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true}}";
+        java.util.List<String> reported = new ArrayList<>();
+        class Reporting extends Capturing {
+            Reporting(HttpResponse<String> r) { super(r); }
+            @Override public OutcomeReport reportOutcome(String rowId, Outcome outcome, StatusClass statusClass) { reported.add(rowId); return null; }
+        }
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.withOutcomeReporting();
+        MockHttpServletRequest req = post("{}");
+        MockFilterChain first = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Reporting(stub(200, consumed)), r -> "write:payments", options)
+            .doFilter(req, new MockHttpServletResponse(), first);
+        jakarta.servlet.http.HttpServletRequest passed = (jakarta.servlet.http.HttpServletRequest) first.getRequest();
+        assertNotNull(passed.getAttribute("agentadmit.actionConfirmation"));
+        assertEquals("row_A", passed.getAttribute("agentadmit.auditRowId"));
+        // The forward verifies B: accepted, no confirmation, no audit row.
+        MockFilterChain second = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Reporting(stub(200, ACTIVE_BODY)), r -> "write:payments", options)
+            .doFilter(passed, new MockHttpServletResponse(), second);
+        jakarta.servlet.http.HttpServletRequest again = (jakarta.servlet.http.HttpServletRequest) second.getRequest();
+        assertNull(again.getAttribute("agentadmit.actionConfirmation"), "B never carries A's confirmation");
+        assertNull(again.getAttribute("agentadmit.auditRowId"), "B never carries A's audit row");
+        assertEquals(List.of("row_A"), reported, "only A's own pass reports against row_A, once");
+    }
+
+    @Test
+    void forScopesRefusesAScopeLongerThanTheWireCap() {
+        assertThrows(IllegalArgumentException.class, () -> AgentAdmitFilter.Options.defaults()
+            .forScopes(java.util.Set.of("w".repeat(VerifyTelemetry.MAX_SCOPE_USED_LENGTH + 1))));
+    }
 }
