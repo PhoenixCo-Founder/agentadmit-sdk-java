@@ -1063,7 +1063,7 @@ class ActionMoneyTest {
         assertEquals(2, other.bodies.size());
         assertEquals("delete:records", other.bodies.get(1).get("scope_used"));
 
-        // The same path under another method, scope or token is verified.
+        // The same path under another method or token is verified.
         Reporting method = new Reporting(stub(200, activeWithRow("row_A")));
         AgentAdmitFilter methodFilter = new AgentAdmitFilter(config(), method, byPath, options);
         MockHttpServletRequest put = post("{}");
@@ -1071,15 +1071,6 @@ class ActionMoneyTest {
         put.setMethod("PUT");
         methodFilter.doFilter(resultDispatch(put), new MockHttpServletResponse(), new MockFilterChain());
         assertEquals(2, method.bodies.size());
-
-        String[] scope = {"write:payments"};
-        Reporting scoped = new Reporting(stub(200, activeWithRow("row_A")));
-        AgentAdmitFilter scopedFilter = new AgentAdmitFilter(config(), scoped, r -> scope[0], options);
-        MockHttpServletRequest rescoped = post("{}");
-        scopedFilter.doFilter(rescoped, new MockHttpServletResponse(), new MockFilterChain());
-        scope[0] = "delete:records";
-        scopedFilter.doFilter(resultDispatch(rescoped), new MockHttpServletResponse(), new MockFilterChain());
-        assertEquals(2, scoped.bodies.size());
 
         Reporting token = new Reporting(stub(200, activeWithRow("row_A")));
         AgentAdmitFilter tokenFilter = new AgentAdmitFilter(config(), token, byPath, options);
@@ -1147,6 +1138,70 @@ class ActionMoneyTest {
         switchingFilter.doFilter(resultDispatch(twice), new MockHttpServletResponse(), afterRefusal);
         assertTrue(switching.bodies.size() > beforeAsync, "verified again after the refused pass");
         assertNull(afterRefusal.getRequest());
+    }
+
+    /** Tells operations apart by reading the request body. */
+    private static final RequiredScopeResolver BODY_READING_RESOLVER = r -> {
+        try {
+            return new String(r.getInputStream().readAllBytes(), StandardCharsets.UTF_8).contains("\"pay\"")
+                ? "write:payments" : "read:things";
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    };
+
+    /**
+     * A body-reading resolver, a filter without forScopes registered for
+     * ASYNC too, and an asynchronous handler: the result dispatch arrives on
+     * the original request, whose one-shot body is spent. It is recognised
+     * without the resolver and rendered; nothing is verified twice.
+     */
+    @Test
+    void aBodyReadingResolverAndAnAsyncHandlerWorkTogether() throws Exception {
+        for (String path : List.of("/api/payments", "/api/deferred")) {
+            Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+            AgentAdmitFilter filter = new AgentAdmitFilter(config(), client, BODY_READING_RESOLVER,
+                AgentAdmitFilter.Options.withActionSummaryAndOutcomeReporting((r, b) -> "Pay")
+                    .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD")));
+            org.springframework.test.web.servlet.MockMvc mvc =
+                org.springframework.test.web.servlet.setup.MockMvcBuilders
+                    .standaloneSetup(new AsyncPaymentsController()).addFilters(filter).build();
+            org.springframework.test.web.servlet.MvcResult started = mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                    .header("Authorization", "Bearer ag_at_dummy_token")
+                    .contentType("application/json").content("{\"op\":\"pay\"}")).andReturn();
+            assertEquals(1, client.bodies.size());
+            assertEquals("write:payments", client.bodies.get(0).get("scope_used"), "the scope read from the body");
+            assertEquals(-1, started.getRequest().getInputStream().read(), "the original body is spent");
+            started.getAsyncResult(5000);
+            org.springframework.test.web.servlet.MvcResult done = mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(started)).andReturn();
+            assertEquals(200, done.getResponse().getStatus(), path);
+            assertEquals(path.equals("/api/payments") ? "paid" : "deferred", done.getResponse().getContentAsString());
+            assertEquals(1, client.bodies.size(), path + ": one verify");
+            assertEquals(List.of(), client.reported);
+        }
+    }
+
+    /**
+     * A fast result asks for its dispatch before the chain unwinds, on a
+     * container that stops reporting isAsyncStarted() from then on: the
+     * default 200 of the first pass is not reported as executed.
+     */
+    @Test
+    void aResultAlreadyWaitingForItsDispatchIsNotReported() throws Exception {
+        Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+        jakarta.servlet.FilterChain fastResult = (rq, rs) -> {
+            MockHttpServletRequest mock = (MockHttpServletRequest) rq;
+            resultDispatch(mock);
+            mock.setDispatcherType(jakarta.servlet.DispatcherType.REQUEST);
+            mock.setAsyncStarted(false);
+        };
+        MockHttpServletRequest req = post("{}");
+        new AgentAdmitFilter(config(), client, r -> "write:payments", AgentAdmitFilter.Options.withOutcomeReporting())
+            .doFilter(req, new MockHttpServletResponse(), fastResult);
+        assertFalse(req.isAsyncStarted());
+        assertEquals(List.of(), client.reported, "a result waiting for its dispatch has no final status");
     }
 
     /** Without forScopes, a resolver that reads the body gets the cached copy, as before 2.1.0. */

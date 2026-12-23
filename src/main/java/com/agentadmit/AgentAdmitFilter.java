@@ -103,7 +103,8 @@ public class AgentAdmitFilter implements Filter {
      *        never reported, and reporting failures are logged without
      *        replacing the app response. 2.1.0: when the request reports
      *        {@code isAsyncStarted()} as the chain returns (the handler
-     *        started asynchronous processing), the status is not final and
+     *        started asynchronous processing), or a Spring MVC asynchronous
+     *        result is waiting for its dispatch, the status is not final and
      *        nothing is reported for that call; the app reports it with
      *        {@link IntrospectionClient#reportOutcome} and the
      *        {@code agentadmit.auditRowId} request attribute.
@@ -352,15 +353,17 @@ public class AgentAdmitFilter implements Filter {
     /**
      * 2.1.0: the call the LAST accepted AgentAdmit verify on a request was
      * for: which filter, who (a digest of the token, never the token) and
-     * what (method, request URI, query string, the scope the resolver
-     * returned). One record per request, under
+     * what (method, request URI, query string). The scope is not part of it:
+     * it is a function of that same request, and a resolver that reads the
+     * body could not resolve it again once the body is consumed. One record
+     * per request, under
      * {@link #VERIFIED_CALL_ATTRIBUTE}; every verifying pass of this filter
      * and of {@link CallerConsentFilter} removes it before it verifies, so it
      * never outlives the verification the shared {@code agentadmit.*}
      * attributes belong to.
      */
     private record VerifiedCall(AgentAdmitFilter filter, String tokenDigest, String method,
-                                String requestUri, String queryString, String scope) { }
+                                String requestUri, String queryString) { }
 
     /**
      * 2.1.0: request attribute holding the {@link VerifiedCall} of the last
@@ -457,9 +460,10 @@ public class AgentAdmitFilter implements Filter {
      * outcome report: the dispatch in which Spring MVC renders the result of
      * an asynchronous handler (its {@code WebAsyncManager} on the request
      * holds a concurrent result, so the handler method is not invoked again),
-     * and only when the token, method, request URI, query string and resolved
-     * scope are those of the call this same filter was the last to accept on
-     * the request. A second verify there would find a confirm-each-time
+     * and only when the token, method, request URI and query string are
+     * those of the call this same filter was the last to accept on the
+     * request. The resolver and the callbacks do not run on that pass (the
+     * body they may read was consumed on the first one). A second verify there would find a confirm-each-time
      * confirmation already spent. Every other {@code ASYNC} dispatch (an
      * {@code AsyncContext.dispatch} of the app's own, another route or query,
      * a request another AgentAdmit filter verified in between, an app without
@@ -514,11 +518,12 @@ public class AgentAdmitFilter implements Filter {
             // second verify could refuse a finished call (a confirm-each-time
             // confirmation is single-use), so it is passed on as it is: no
             // verify, no body read, no report. Decided before the body is
-            // touched: it was read on the first pass.
+            // touched and without the resolver: the body was read on the
+            // first pass, and a resolver may need it.
             if (httpReq.getDispatcherType() == DispatcherType.ASYNC
                     && httpReq.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
                     && rendersConcurrentResult(httpReq)
-                    && accepted.equals(verifiedCall(httpReq, token, resolveScopeUsed(httpReq)))) {
+                    && accepted.equals(verifiedCall(httpReq, token))) {
                 chain.doFilter(request, response);
                 return;
             }
@@ -648,7 +653,7 @@ public class AgentAdmitFilter implements Filter {
                 ownAuditRowId = result.auditRowId();
                 // Accepted: Spring MVC's result dispatch of this same call
                 // is not verified again (see the dispatcher-types note above).
-                httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCall(original, token, scopeUsed));
+                httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCall(original, token));
 
                 logger.debug("AgentAdmit: validated agent token for user={} scopes={}", 
                     result.userId(), result.scopes());
@@ -692,16 +697,19 @@ public class AgentAdmitFilter implements Filter {
             // final status yet, and whether it ends well is not observable
             // from here (an aborted write still completes the cycle with the
             // status unchanged). Nothing is reported; the app reports it.
-            if (!postReq.isAsyncStarted()) {
+            // A Spring MVC result that is already waiting for its dispatch
+            // counts too: some containers stop reporting isAsyncStarted()
+            // once the dispatch has been requested.
+            if (!postReq.isAsyncStarted() && !rendersConcurrentResult(postReq)) {
                 reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
             }
         }
     }
 
-    private VerifiedCall verifiedCall(HttpServletRequest request, String token, String scope) {
+    private VerifiedCall verifiedCall(HttpServletRequest request, String token) {
         return new VerifiedCall(this,
             VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
-            request.getMethod(), request.getRequestURI(), request.getQueryString(), scope);
+            request.getMethod(), request.getRequestURI(), request.getQueryString());
     }
 
     /**

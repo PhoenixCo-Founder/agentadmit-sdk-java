@@ -341,7 +341,8 @@ observed class. It never reports `unknown` automatically, never reports when
 the handler aborts or no status class is observable, and outcome-reporting
 errors are logged without replacing your app's response. When the handler
 started asynchronous processing (the request reports `isAsyncStarted()` when
-the chain returns, as with a `DeferredResult` or a `Callable`), the status is
+the chain returns, or a Spring MVC result is waiting for its dispatch, as
+with a `DeferredResult` or a `Callable`), the status is
 not final yet, and since 2.1.0 the filter reports nothing for that call:
 report it yourself with `reportOutcome` and the `agentadmit.auditRowId`
 request attribute once your result is known. For confirm-each-time routes,
@@ -352,7 +353,7 @@ dispatches only, so the filter runs once per request. If you register it for
 `ASYNC` dispatches too, one kind of `ASYNC` pass is not verified a second
 time: the dispatch in which Spring MVC renders the result of an asynchronous
 handler (a `Callable` or a `DeferredResult`), when it has the same token,
-method, path, query string and scope as the call this filter was the last to
+method, path and query string as the call this filter was the last to
 accept on the request. A second verify would find a confirm-each-time
 confirmation already used. Nothing is reported for that pass. Every other
 `ASYNC` dispatch, including one your own code makes with
@@ -656,9 +657,13 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   `ActionMoneyOptionError`, `getAppError()`) for your own error handling.
 - A route that gives money must declare the scope it enforces, which the
   auto-configured `RequiredScopeResolver` does for `@RequireScope` routes. When
-  the scope cannot be resolved, the filter answers HTTP 500 `server_error` and
-  sends nothing, so the payment is not verified without the scope that
-  decides whether it needs a confirmation.
+  your money provider returns an amount and the scope cannot be resolved, the
+  filter answers HTTP 500 `server_error` and sends nothing, so the payment is
+  not verified without the scope that decides whether it needs a
+  confirmation. With `forScopes`, a route whose scope cannot be resolved is
+  outside the set: the provider is not asked, the call is verified without
+  the action fields, and `@RequireScope` refuses a handler whose scope is in
+  the set, as described above.
 - The filter reads the request body once (replayed for your controller) and
   sends its `sha256:` digest, as the action summary does. Each callback gets
   its own copy of the body bytes, so nothing a callback does to them changes
