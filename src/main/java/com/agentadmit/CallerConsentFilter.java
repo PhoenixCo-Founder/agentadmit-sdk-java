@@ -237,12 +237,19 @@ public class CallerConsentFilter implements Filter {
             httpReq.setAttribute("agentadmit.connectionId", result.connectionId());
             httpReq.setAttribute("agentadmit.agentLabel", result.agentLabel());
             httpReq.setAttribute("agentadmit.presence", result.presence());
-            if (result.designatedAgent() != null) {
-                httpReq.setAttribute("agentadmit.designatedAgent", result.designatedAgent());
-            }
-            if (result.agentReported() != null) {
-                httpReq.setAttribute("agentadmit.agentReported", result.agentReported());
-            }
+            // 2.1.0: written or removed on every verify, as AgentAdmitFilter
+            // does, so a forward from a route that filter verified keeps
+            // nothing of that pass: not its confirmation or audit row, and
+            // not the scope and money markers @RequireScope reads (this
+            // filter reads no body and sends no amount).
+            setOrRemove(httpReq, "agentadmit.designatedAgent", result.designatedAgent());
+            setOrRemove(httpReq, "agentadmit.agentReported", result.agentReported());
+            setOrRemove(httpReq, "agentadmit.actionConfirmation", result.actionConfirmation());
+            setOrRemove(httpReq, "agentadmit.auditRowId", result.auditRowId());
+            httpReq.removeAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE);
+            httpReq.removeAttribute(AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE);
+            httpReq.removeAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE);
+            httpReq.removeAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE);
             httpReq.setAttribute("agentadmit.consent", consent);
             chain.doFilter(request, response);
             return;
@@ -323,5 +330,10 @@ public class CallerConsentFilter implements Filter {
         response.getWriter().write(
             "{\"error\":\"" + error + "\",\"error_description\":\""
                 + description.replace("\"", "\\\"") + "\"}");
+    }
+
+    private static void setOrRemove(HttpServletRequest request, String name, Object value) {
+        if (value == null) request.removeAttribute(name);
+        else request.setAttribute(name, value);
     }
 }

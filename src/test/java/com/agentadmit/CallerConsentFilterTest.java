@@ -490,4 +490,38 @@ class CallerConsentFilterTest {
         assertEquals(403, resp.getStatus());
         assertTrue(resp.getContentAsString().contains("consent_not_granted"));
     }
+
+    @Test
+    void aForwardFromARouteAgentAdmitFilterVerifiedKeepsNothingOfThatPass() throws Exception {
+        String first = "{\"active\":true,\"user_id\":\"user_0\",\"connection_id\":\"conn_0\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true}}";
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        MockFilterChain firstChain = new MockFilterChain();
+        new AgentAdmitFilter(configWith(), new OneResponseIntrospectionClient(stubResponse(200, first)),
+            r -> "write:payments", options)
+            .doFilter(agentRequest(), new MockHttpServletResponse(), firstChain);
+        jakarta.servlet.http.HttpServletRequest passed =
+            (jakarta.servlet.http.HttpServletRequest) firstChain.getRequest();
+        assertNotNull(passed.getAttribute("agentadmit.actionConfirmation"));
+        assertEquals("row_A", passed.getAttribute("agentadmit.auditRowId"));
+        assertEquals("write:payments", passed.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE));
+        assertEquals(Boolean.TRUE, passed.getAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE));
+
+        // The forward: another route, verified by this filter on the same request.
+        MockFilterChain second = new MockFilterChain();
+        filter(stubResponse(200, ACTIVE_BODY), null, CallerConsentFilter.Options.defaults())
+            .doFilter(passed, new MockHttpServletResponse(), second);
+        jakarta.servlet.http.HttpServletRequest again =
+            (jakarta.servlet.http.HttpServletRequest) second.getRequest();
+        assertNotNull(again, "the second call is accepted");
+        assertEquals("user_1", again.getAttribute("agentadmit.userId"));
+        for (String name : java.util.List.of("agentadmit.actionConfirmation", "agentadmit.auditRowId",
+                AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE, AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE,
+                AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE)) {
+            assertNull(again.getAttribute(name), name + " of the first pass is gone");
+        }
+    }
 }

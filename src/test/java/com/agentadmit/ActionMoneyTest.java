@@ -775,4 +775,146 @@ class ActionMoneyTest {
         assertThrows(IllegalArgumentException.class, () -> AgentAdmitFilter.Options.defaults()
             .forScopes(java.util.Set.of("w".repeat(VerifyTelemetry.MAX_SCOPE_USED_LENGTH + 1))));
     }
+
+    // ---- Second read 7 ----
+
+    /** Exactly the wire cap (VerifyTelemetry.MAX_SCOPE_USED_LENGTH); a literal, because an annotation needs a constant. */
+    static final String S120 = "write:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+    @org.springframework.web.bind.annotation.RestController
+    static class LongScopeController {
+        @org.springframework.web.bind.annotation.PostMapping("/api/long")
+        @RequireScope(S120)
+        public String run() { return "ok"; }
+    }
+
+    /** Runs the filter, then the aspect on the handler whose scope is S120. */
+    private static Object filterThenLongScopeHandler(RequiredScopeResolver resolver, MockHttpServletResponse resp,
+                                                     AgentAdmitFilter.Options options, Capturing client) throws Throwable {
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), client, resolver, options)
+            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        assertNotNull(chain.getRequest(), "the filter passes the call on");
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+            new org.springframework.web.context.request.ServletRequestAttributes(
+                (jakarta.servlet.http.HttpServletRequest) chain.getRequest(), resp));
+        try {
+            RequireScope annotation = LongScopeController.class.getMethod("run").getAnnotation(RequireScope.class);
+            return new ScopeEnforcementAspect().enforceScope(proceeding(), annotation);
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+    }
+
+    @Test
+    void aResolvedScopeThatEqualsAForScopesScopeOnlyOnceShortenedNeverRunsTheHandler() throws Throwable {
+        assertEquals(VerifyTelemetry.MAX_SCOPE_USED_LENGTH, S120.length());
+        String granted = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"" + S120 + "\"]}";
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of(S120));
+        // The resolver returns the configured scope plus a suffix: outside
+        // the set as returned, equal to it once shortened for the wire.
+        Capturing client = new Capturing(stub(200, granted));
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        Object result = filterThenLongScopeHandler(r -> S120 + "-other", resp, options, client);
+        assertEquals(S120, client.bodies.get(0).get("scope_used"), "the wire value is the shortened scope");
+        assertFalse(client.bodies.get(0).containsKey("action_amount"), "no money was read for this call");
+        assertNull(result, "the handler does not run");
+        assertEquals(500, resp.getStatus());
+        assertEquals("server_error", json(resp).get("error"));
+        // The resolver returns the scope itself: money is sent and the handler runs.
+        Capturing exact = new Capturing(stub(200, granted));
+        assertSame(PROCEEDED, filterThenLongScopeHandler(r -> S120, new MockHttpServletResponse(), options, exact));
+        assertEquals("50.00", exact.bodies.get(0).get("action_amount"));
+        // A filter without forScopes and without money is unchanged.
+        assertSame(PROCEEDED, filterThenLongScopeHandler(r -> S120 + "-other", new MockHttpServletResponse(),
+            AgentAdmitFilter.Options.defaults(), new Capturing(stub(200, granted))));
+    }
+
+    private static String activeWithRow(String rowId) {
+        return "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"" + rowId + "\"}";
+    }
+
+    @Test
+    void aPassNestedInsideAnotherReportsItsOwnRowAndTheOuterOneItsOwn() throws Throwable {
+        java.util.List<String> reported = new ArrayList<>();
+        class Reporting extends Capturing {
+            Reporting(HttpResponse<String> r) { super(r); }
+            @Override public OutcomeReport reportOutcome(String rowId, Outcome outcome, StatusClass statusClass) { reported.add(rowId); return null; }
+        }
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.withOutcomeReporting();
+        AgentAdmitFilter inner = new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_B"))),
+            r -> "write:payments", options);
+        // The forward happens INSIDE the outer pass's chain, on the same request.
+        jakarta.servlet.FilterChain forwards = (rq, rs) -> inner.doFilter(rq, rs, new MockFilterChain());
+        new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_A"))), r -> "write:payments", options)
+            .doFilter(post("{}"), new MockHttpServletResponse(), forwards);
+        assertEquals(List.of("row_B", "row_A"), reported, "B reports its row, then A its own, once each");
+    }
+
+    @Test
+    void anAsyncHandlerIsReportedOnceWhenItCompletesWithTheStatusItHasThen() throws Throwable {
+        java.util.List<String> reported = new ArrayList<>();
+        class Reporting extends Capturing {
+            Reporting(HttpResponse<String> r) { super(r); }
+            @Override public OutcomeReport reportOutcome(String rowId, Outcome outcome, StatusClass statusClass) {
+                reported.add(rowId + ":" + outcome.name());
+                return null;
+            }
+        }
+        MockHttpServletRequest req = post("{}");
+        req.setAsyncSupported(true);
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        // The handler starts async processing and returns with the default 200.
+        jakarta.servlet.FilterChain startsAsync = (rq, rs) -> rq.startAsync();
+        new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_A"))), r -> "write:payments",
+            AgentAdmitFilter.Options.withOutcomeReporting())
+            .doFilter(req, resp, startsAsync);
+        assertEquals(List.of(), reported, "nothing is reported while the handler is still running");
+        // It fails later; the container completes the cycle.
+        resp.setStatus(500);
+        req.getAsyncContext().complete();
+        assertEquals(List.of("row_A:" + IntrospectionClient.Outcome.FAILED.name()), reported);
+        // A handler that did not start async is reported at once, as before.
+        reported.clear();
+        new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_C"))), r -> "write:payments",
+            AgentAdmitFilter.Options.withOutcomeReporting())
+            .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(List.of("row_C:" + IntrospectionClient.Outcome.EXECUTED.name()), reported);
+    }
+
+    @Test
+    void callbacksReadTheRouteScopeTheFilterResolved() throws Exception {
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options
+            .withActionSummary((r, b) ->
+                "delete:records".equals(r.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))
+                    ? "Delete 3 records" : "Pay invoice 1042")
+            .withActionMoney((r, b) ->
+                "write:payments".equals(r.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))
+                    ? ActionMoney.of("50.00", "USD") : null)
+            .forScopes(java.util.Set.of("write:payments", "delete:records"));
+        Capturing pay = new Capturing(stub(200, ACTIVE_BODY));
+        new AgentAdmitFilter(config(), pay, r -> "write:payments", options)
+            .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals("50.00", pay.bodies.get(0).get("action_amount"));
+        assertEquals("Pay invoice 1042", pay.bodies.get(0).get("action_summary"));
+        // The other protected route keeps its digest and its own summary, and sends no money.
+        Capturing del = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletRequest req = post("{}");
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), del, r -> "delete:records", options)
+            .doFilter(req, new MockHttpServletResponse(), chain);
+        assertEquals("Delete 3 records", del.bodies.get(0).get("action_summary"));
+        assertNotNull(del.bodies.get(0).get("request_digest"));
+        assertFalse(del.bodies.get(0).containsKey("action_amount"));
+        assertEquals("delete:records", req.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE));
+        // A later pass whose lookup finds nothing removes the attribute.
+        new AgentAdmitFilter(config(), new Capturing(stub(200, ACTIVE_BODY)), r -> null, options)
+            .doFilter((jakarta.servlet.http.HttpServletRequest) chain.getRequest(),
+                new MockHttpServletResponse(), new MockFilterChain());
+        assertNull(req.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE));
+    }
 }

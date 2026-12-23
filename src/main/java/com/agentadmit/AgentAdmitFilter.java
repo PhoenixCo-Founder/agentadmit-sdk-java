@@ -99,7 +99,9 @@ public class AgentAdmitFilter implements Filter {
      * @param reportOutcomeAfterResponse when true, the filter reports
      *        {@code executed} for final response status codes below 400 and
      *        {@code failed} for status codes 400 and above, after the app
-     *        response has completed normally. Aborted/missing responses are
+     *        response has completed normally (2.1.0: for a handler that
+     *        started asynchronous processing, once, when the async cycle
+     *        completes). Aborted/missing responses are
      *        never reported, and reporting failures are logged without
      *        replacing the app response.
      * @param actionMoney 2.1.0: reads the amount, currency and payee of the
@@ -322,6 +324,19 @@ public class AgentAdmitFilter implements Filter {
      */
     public static final String ACTION_MONEY_SENT_ATTRIBUTE = "agentadmit.actionMoneySent";
 
+    /**
+     * Request attribute (2.1.0): the scope the {@link RequiredScopeResolver}
+     * returned for this route, exactly as returned, set BEFORE the
+     * {@link ActionSummary} and {@link ActionMoney.Provider} callbacks run so
+     * they can tell one protected route from another without comparing
+     * paths. It is the same value {@link Options#forScopes} was decided on.
+     * Written or removed on every pass of the filter over a request with an
+     * AgentAdmit token; absent when no resolver is configured or the lookup
+     * found nothing. It says which route this is, not that the call was
+     * verified.
+     */
+    public static final String ROUTE_SCOPE_ATTRIBUTE = "agentadmit.routeScope";
+
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
     static final String MONEY_WITHOUT_SCOPE_MESSAGE =
         "This route reports an amount, but the scope it enforces could not be determined.";
@@ -436,12 +451,14 @@ public class AgentAdmitFilter implements Filter {
             // resolved FIRST, from the handler mapping, and the body is read
             // only on a route in the set: every other route keeps its body
             // and form parameters as the container gives them.
+            //
+            // 2.1.0: the scope is resolved ONCE per pass, before the body is
+            // touched and before the callbacks run; the callbacks read that
+            // same value from ROUTE_SCOPE_ATTRIBUTE.
             boolean bodyRoute = options.actionSummary() != null || options.actionMoney() != null;
-            String scopeUsed = null;
-            boolean scopeResolved = false;
+            final String scopeUsed = resolveScopeUsed(httpReq);
+            setOrRemove(httpReq, ROUTE_SCOPE_ATTRIBUTE, scopeUsed);
             if (bodyRoute && options.bodyScopes() != null) {
-                scopeUsed = resolveScopeUsed(httpReq);
-                scopeResolved = true;
                 bodyRoute = scopeUsed != null && options.bodyScopes().contains(scopeUsed);
             }
             byte[] body = null;
@@ -491,7 +508,6 @@ public class AgentAdmitFilter implements Filter {
             // 2.1.0: a confirmation is staged only for a call that declares
             // the scope it exercises. Money without a usable scope is never
             // sent on a standing grant alone: the call fails locally.
-            if (!scopeResolved) scopeUsed = resolveScopeUsed(httpReq);
             if (money != null && (scopeUsed == null || scopeUsed.isBlank()
                     || scopeUsed.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH)) {
                 logger.warn("AgentAdmit: action money given but the route's scope could not be resolved; call refused");
@@ -519,9 +535,16 @@ public class AgentAdmitFilter implements Filter {
                 // Written (or removed) on EVERY verify, so a second pass of the
                 // filter over the same request (a forward) never leaves the
                 // scope of an earlier verification behind.
-                // The scope as SENT (normalized by VerifyTelemetry), never the
-                // raw resolver value.
-                setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE, telemetry.scopeUsed());
+                // The scope as SENT, and only when it is exactly the scope
+                // the resolver returned. A value VerifyTelemetry had to
+                // shorten is not the route's scope (a resolved scope longer
+                // than the wire cap whose first characters equal a forScopes
+                // scope misses the set raw and would equal it once
+                // shortened): nothing is recorded then, and @RequireScope
+                // refuses a handler that needs the match.
+                String declaredScope = telemetry.scopeUsed();
+                setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE,
+                    declaredScope != null && declaredScope.equals(scopeUsed) ? declaredScope : null);
                 setOrRemove(httpReq, ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
                 setOrRemove(httpReq, ACTION_MONEY_SENT_ATTRIBUTE, money != null ? Boolean.TRUE : null);
                 httpReq.setAttribute("agentadmit.userId", result.userId());
@@ -576,7 +599,44 @@ public class AgentAdmitFilter implements Filter {
         if (options.reportOutcomeAfterResponse()
                 && response instanceof HttpServletResponse httpResp
                 && request instanceof HttpServletRequest postReq) {
-            reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
+            if (ownAuditRowId != null && postReq.isAsyncStarted()) {
+                reportWhenAsyncCompletes(postReq, httpResp, ownAuditRowId);
+            } else {
+                reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
+            }
+        }
+    }
+
+    /**
+     * 2.1.0: the handler started asynchronous processing, so the status the
+     * response has when the chain returns is not final. The outcome is
+     * reported once, when the container completes the async cycle, against
+     * this pass's own row and with the status the response has then.
+     */
+    private void reportWhenAsyncCompletes(HttpServletRequest request, HttpServletResponse response,
+                                          String rowId) {
+        java.util.concurrent.atomic.AtomicBoolean reported = new java.util.concurrent.atomic.AtomicBoolean();
+        jakarta.servlet.AsyncListener listener = new jakarta.servlet.AsyncListener() {
+            @Override public void onComplete(jakarta.servlet.AsyncEvent event) {
+                if (reported.compareAndSet(false, true)) {
+                    reportAutomaticOutcome(request, response, rowId);
+                }
+            }
+            @Override public void onTimeout(jakarta.servlet.AsyncEvent event) { }
+            @Override public void onError(jakarta.servlet.AsyncEvent event) { }
+            @Override public void onStartAsync(jakarta.servlet.AsyncEvent event) {
+                // A new async cycle drops the listeners of the one before.
+                event.getAsyncContext().addListener(this);
+            }
+        };
+        try {
+            request.getAsyncContext().addListener(listener);
+        } catch (IllegalStateException e) {
+            // The cycle ended between the check and the registration: the
+            // status is final now.
+            if (reported.compareAndSet(false, true)) {
+                reportAutomaticOutcome(request, response, rowId);
+            }
         }
     }
 

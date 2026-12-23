@@ -339,8 +339,13 @@ After `chain.doFilter` returns normally, the filter maps response status
 classes below 400 to `executed` and 400 or above to `failed`, then reports the
 observed class. It never reports `unknown` automatically, never reports when
 the handler aborts or no status class is observable, and outcome-reporting
-errors are logged without replacing your app's response. For confirm-each-time
-routes, use `Options.withActionSummaryAndOutcomeReporting(...)`.
+errors are logged without replacing your app's response. When the handler
+started asynchronous processing (the request reports `isAsyncStarted()` when
+the chain returns, as with a `DeferredResult` or a `Callable`), the status is
+not final yet: since 2.1.0 the filter registers an `AsyncListener` and reports
+once, when the async cycle completes, with the status the response has then.
+For confirm-each-time routes, use
+`Options.withActionSummaryAndOutcomeReporting(...)`.
 
 ## Confirm Each Time (Exercise-Time Human Confirmation)
 
@@ -473,17 +478,44 @@ action money option.
 
 This bean replaces the summary-only filter above: register one verifying
 filter per route, or both filters verify the same call and the first can use
-up the confirmation before the second sees it.
+up the confirmation before the second sees it. Because it replaces that
+filter, it has to keep doing that filter's work for your other
+confirm-each-time routes. Put every scope whose route needs a summary and a
+digest into `forScopes`, not only the scopes that move money: a route whose
+scope is not in the set is verified without a digest and without a summary.
+The example covers two routes, one that pays an invoice and one that deletes
+records; only the first moves money.
+
+The filter resolves the route's scope once, before your callbacks run, and
+sets it on the request as `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE`, so a
+callback tells the routes apart by scope, without comparing paths.
 
 ```java
 @Bean
-AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
-                                IntrospectionClient introspectionClient,
-                                RequiredScopeResolver scopeResolver,
-                                ObjectMapper mapper) {
+AgentAdmitFilter confirmEachTimeFilter(AgentAdmitConfig config,
+                                       IntrospectionClient introspectionClient,
+                                       RequiredScopeResolver scopeResolver,
+                                       ObjectMapper mapper) {
     return new AgentAdmitFilter(config, introspectionClient, scopeResolver,
-        AgentAdmitFilter.Options.withActionSummary((request, body) -> "Pay invoice 1042")
+        AgentAdmitFilter.Options.withActionSummary((request, body) -> {
+                // One summary per protected route, chosen by the route's scope.
+                if ("delete:records".equals(
+                        request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+                    return "Delete the selected records";
+                }
+                try {
+                    // The label names the invoice this request pays.
+                    return "Pay invoice " + mapper.readTree(body).path("invoice_number").asText();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            })
             .withActionMoney((request, body) -> {
+                // Deleting records moves no money: null sends none.
+                if (!"write:payments".equals(
+                        request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+                    return null;
+                }
                 try {
                     JsonNode p = mapper.readTree(body);
                     // "50.00", "USD", and an optional "Alex Rivera". textValue()
@@ -501,14 +533,26 @@ AgentAdmitFilter paymentsFilter(AgentAdmitConfig config,
                     throw new UncheckedIOException(e);
                 }
             })
-            // Only routes whose @RequireScope is write:payments are read.
-            .forScopes(Set.of("write:payments")));
+            // Only routes whose @RequireScope is one of these are read.
+            .forScopes(Set.of("write:payments", "delete:records")));
 }
 
 @PostMapping("/api/payments")
 @RequireScope("write:payments")
 public Payment pay(@RequestBody PaymentRequest request) { ... }
+
+@PostMapping("/api/records/delete")
+@RequireScope("delete:records")
+public void deleteRecords(@RequestBody DeleteRequest request) { ... }
 ```
+
+- `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE` holds the scope the
+  `RequiredScopeResolver` returned for the route, exactly as returned, and it
+  is the value `forScopes` was decided on. The filter sets or removes it on
+  every pass over a request with an AgentAdmit token. It says which route
+  this is, not that the call was verified. A summary callback that throws is
+  left out of the verify call and the call goes on; a money callback that
+  throws fails the call (below).
 
 - `forScopes` decides by the scope of the handler the request dispatches to,
   so every spelling of a path that reaches the same handler (a matrix
@@ -522,7 +566,10 @@ public Payment pay(@RequestBody PaymentRequest request) { ... }
   `server_error` and the handler does not run. The same check runs, with or
   without `forScopes`, on every call whose verify carried an amount: the
   handler runs only when its `@RequireScope` is the scope that verify
-  declared.
+  declared. A scope the resolver returns that is longer than 120 characters
+  is cut to 120 for the verify call (a call that gives money on such a route
+  is refused before verify) and is not recorded as the declared scope, so a
+  handler that needs the match is refused.
 - Without `forScopes` the options apply on every request with an AgentAdmit
   token, as in 2.0: your providers then return `null` for routes that are not
   payments. The filter reads the raw body and replays it as a stream and a
