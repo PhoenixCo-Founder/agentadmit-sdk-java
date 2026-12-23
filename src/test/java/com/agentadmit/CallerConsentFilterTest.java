@@ -619,4 +619,74 @@ class CallerConsentFilterTest {
             }
         }
     }
+
+    /**
+     * Second read 13: a later dispatch of the same request that carries no
+     * agent token (an internal forward that swapped the credential) is
+     * another caller class and another call. Nothing of the agent
+     * verification stays visible beside its own decision.
+     */
+    @Test
+    void aDispatchOfAnotherCallerClassKeepsNothingOfAnAgentVerification() throws Exception {
+        String accepted = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true},"
+            + "\"consent\":{\"caller_class\":\"external_agent\",\"granted\":true,\"source\":\"setting\"}}";
+        String inAppGranted = "{\"caller_class\":\"in_app_ai\",\"granted\":true,\"source\":\"setting\"}";
+        String humanDenied = "{\"caller_class\":\"human_session\",\"granted\":false,\"source\":\"setting\"}";
+        java.util.List<String> agentOnly = java.util.List.of("agentadmit.userId", "agentadmit.scopes",
+            "agentadmit.connectionId", "agentadmit.actionConfirmation", "agentadmit.auditRowId",
+            AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
+        for (String next : java.util.List.of("human deferred", "in-app AI granted", "human gated and refused")) {
+            // One request object across both dispatches; the second one has no agent token.
+            String[] authorization = {"Bearer ag_at_dummy_token"};
+            MockHttpServletRequest req = new MockHttpServletRequest() {
+                @Override public String getHeader(String name) {
+                    return "Authorization".equalsIgnoreCase(name) ? authorization[0] : super.getHeader(name);
+                }
+            };
+            MockFilterChain firstChain = new MockFilterChain();
+            filter(stubResponse(200, accepted), null, CallerConsentFilter.Options.defaults())
+                .doFilter(req, new MockHttpServletResponse(), firstChain);
+            assertNotNull(firstChain.getRequest(), "the agent call is accepted");
+            for (String name : agentOnly) assertNotNull(req.getAttribute(name), name);
+            Object agentVerdict = req.getAttribute("agentadmit.consent");
+            assertNotNull(agentVerdict);
+
+            authorization[0] = null;
+            CallerConsentFilter second = switch (next) {
+                case "human deferred" -> filter(null, null, CallerConsentFilter.Options.defaults());
+                case "in-app AI granted" -> filter(null, stubResponse(200, inAppGranted),
+                    new CallerConsentFilter.Options(r -> "user_9", r -> "in_app_ai", null, null, false));
+                default -> filter(null, stubResponse(200, humanDenied),
+                    new CallerConsentFilter.Options(r -> "user_9", null, null, null, true));
+            };
+            MockFilterChain secondChain = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            second.doFilter(req, resp, secondChain);
+            for (String name : agentOnly) {
+                assertNull(req.getAttribute(name), next + ": " + name + " of the agent call is gone");
+            }
+            assertNotSame(agentVerdict, req.getAttribute("agentadmit.consent"), next);
+            switch (next) {
+                case "human deferred" -> {
+                    assertNotNull(secondChain.getRequest());
+                    assertEquals("user", req.getAttribute("agentadmit.authType"));
+                    assertNull(req.getAttribute("agentadmit.consent"), "no verdict was evaluated for this class");
+                }
+                case "in-app AI granted" -> {
+                    assertNotNull(secondChain.getRequest());
+                    assertEquals("in_app_ai", req.getAttribute("agentadmit.authType"));
+                    assertEquals("in_app_ai",
+                        ((Map<?, ?>) req.getAttribute("agentadmit.consent")).get("caller_class"));
+                }
+                default -> {
+                    assertNull(secondChain.getRequest(), "refused");
+                    assertEquals(403, resp.getStatus());
+                    assertNull(req.getAttribute("agentadmit.authType"));
+                    assertNull(req.getAttribute("agentadmit.consent"));
+                }
+            }
+        }
+    }
 }

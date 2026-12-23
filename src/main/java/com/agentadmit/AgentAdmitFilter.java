@@ -882,7 +882,11 @@ public class AgentAdmitFilter implements Filter {
         if (scopeResolver == null) return null;
         try {
             return scopeResolver.resolveRequiredScope(request);
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
+            // RuntimeException only, as before 2.1.0: a checked exception a
+            // resolver lets out (Kotlin, a generic throw) is not turned into
+            // "no scope". It leaves the filter and stops the call, because a
+            // call verified without its scope asks for no confirmation.
             logger.debug("AgentAdmit: scope_used resolution failed; omitting from telemetry", e);
             return null;
         }

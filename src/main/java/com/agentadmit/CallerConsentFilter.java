@@ -66,7 +66,9 @@ import java.util.function.Function;
  * method, request URI and query string). A confirm-each-time confirmation is
  * single-use, so a second verify there would refuse a finished call. Every
  * other dispatch is verified, and every verifying pass first removes the
- * request attributes of an earlier verification.
+ * request attributes of an earlier verification. A dispatch classified as
+ * in-app AI or human session removes them too: what an agent verification
+ * left on the request belongs to another call.
  */
 public class CallerConsentFilter implements Filter {
 
@@ -286,6 +288,14 @@ public class CallerConsentFilter implements Filter {
             chain.doFilter(request, response);
             return;
         }
+
+        // 2.1.0: this dispatch carries no agent token. Whatever an earlier
+        // dispatch of the same request left of an agent verification (an
+        // internal forward that swapped the credential: confirmation, audit
+        // row, agent, scope, consent verdict, acceptance record) belongs to
+        // another call and another caller class; none of it stays visible
+        // beside this class's own decision, granted or refused.
+        AgentAdmitFilter.clearVerificationAttributes(httpReq);
 
         // ── in_app_ai: your own AI code path, gated on the ledger ─────────────
         if (CALLER_CLASS_IN_APP_AI.equals(callerClass)) {

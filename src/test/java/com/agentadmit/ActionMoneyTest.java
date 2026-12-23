@@ -1860,19 +1860,35 @@ class ActionMoneyTest {
         assertSame(boom, ((AgentAdmitException.ActionMoneyOptionError)
             req.getAttribute(AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE)).getAppError());
 
-        // The summary and the resolver are telemetry: the call goes on without them.
+        // The summary is a description: the call goes on without it, and
+        // still declares its scope and body digest, so a confirm-each-time
+        // scope still asks for its confirmation.
         Capturing summaryClient = new Capturing(stub(200, ACTIVE_BODY));
         MockFilterChain summaryChain = new MockFilterChain();
-        new AgentAdmitFilter(config(), summaryClient, r -> {
-            ActionMoneyTest.<RuntimeException>sneak(boom);
-            return null;
-        }, AgentAdmitFilter.Options.withActionSummary((r, b) -> {
+        filter(summaryClient, AgentAdmitFilter.Options.withActionSummary((r, b) -> {
             ActionMoneyTest.<RuntimeException>sneak(boom);
             return null;
         })).doFilter(post("{}"), new MockHttpServletResponse(), summaryChain);
         assertNotNull(summaryChain.getRequest(), "the call goes on");
         assertEquals(1, summaryClient.bodies.size());
         assertFalse(summaryClient.bodies.get(0).containsKey("action_summary"));
-        assertFalse(summaryClient.bodies.get(0).containsKey("scope_used"));
+        assertEquals("write:payments", summaryClient.bodies.get(0).get("scope_used"));
+        assertNotNull(summaryClient.bodies.get(0).get("request_digest"));
+
+        // Second read 13: a checked exception from the scope resolver is NOT
+        // turned into "no scope" (a call verified without its scope asks for
+        // no confirmation). It leaves the filter, as before 2.1.0: nothing is
+        // verified and the chain does not continue.
+        Capturing resolverClient = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain resolverChain = new MockFilterChain();
+        AgentAdmitFilter failingResolver = new AgentAdmitFilter(config(), resolverClient, r -> {
+            ActionMoneyTest.<RuntimeException>sneak(boom);
+            return null;
+        }, AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay"));
+        Throwable thrown = assertThrows(Throwable.class,
+            () -> failingResolver.doFilter(post("{}"), new MockHttpServletResponse(), resolverChain));
+        assertSame(boom, thrown);
+        assertEquals(0, resolverClient.bodies.size(), "no verify call");
+        assertNull(resolverChain.getRequest(), "the handler is not reached");
     }
 }
