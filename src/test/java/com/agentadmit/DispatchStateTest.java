@@ -458,6 +458,142 @@ class DispatchStateTest {
         assertEquals(Map.of(), sdkAttributes(other));
     }
 
+    // ---- Second read 15 ----
+
+    /**
+     * A subclass that overrides the public classifier still decides the
+     * class of a request without an agent token: the request is processed
+     * as the class the override returns (here in-app AI, the ledger asked
+     * and its refusal honored), never as a human session under another
+     * name. A result no such request can have is refused.
+     */
+    @Test
+    void anOverriddenClassifyCallerDecidesTheClassOfARequestWithoutAToken() throws Exception {
+        String[] returned = {"in_app_ai"};
+        AtomicInteger hostedCalls = new AtomicInteger();
+        java.util.function.Function<Boolean, CallerConsentFilter> overriding = granted -> new CallerConsentFilter(
+                config(),
+                new Answers(stub(200, NEW_AGENT)) {
+                    @Override HttpResponse<String> sendIntrospectionRequest(String t, VerifyTelemetry v) {
+                        hostedCalls.incrementAndGet();
+                        return super.sendIntrospectionRequest(t, v);
+                    }
+                },
+                new Ledger(stub(200, verdict("in_app_ai", granted))),
+                new CallerConsentFilter.Options(r -> "user_9", null, null, null, false)) {
+            @Override public String classifyCaller(HttpServletRequest request) { return returned[0]; }
+        };
+
+        // Denied by the ledger: 403, not the human deferral.
+        String[] none = {null};
+        MockHttpServletRequest req = request(none);
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+        overriding.apply(false).doFilter(req, resp, chain);
+        assertNull(chain.getRequest(), "the in-app AI path was taken and the ledger said no");
+        assertEquals(403, resp.getStatus());
+        assertEquals("consent_not_granted", MAPPER.readValue(resp.getContentAsString(), Map.class).get("error"));
+        assertEquals("in_app_ai", req.getAttribute("agentadmit.callerClass"));
+
+        // Granted: processed and published as the class the override returned.
+        req = request(none);
+        chain = new MockFilterChain();
+        overriding.apply(true).doFilter(req, new MockHttpServletResponse(), chain);
+        assertNotNull(chain.getRequest());
+        assertEquals("in_app_ai", req.getAttribute("agentadmit.authType"));
+        assertEquals("in_app_ai", req.getAttribute("agentadmit.callerClass"));
+
+        // A class a request without an agent token cannot have: refused, nothing asked, nothing published.
+        for (String wrong : new String[] {"external_agent", "service_account", null}) {
+            returned[0] = wrong;
+            req = request(none);
+            resp = new MockHttpServletResponse();
+            chain = new MockFilterChain();
+            overriding.apply(true).doFilter(req, resp, chain);
+            assertNull(chain.getRequest(), wrong + ": not passed on as a human session");
+            assertEquals(500, resp.getStatus(), String.valueOf(wrong));
+            assertEquals("server_error", MAPPER.readValue(resp.getContentAsString(), Map.class).get("error"));
+            assertEquals(Map.of(), sdkAttributes(req), String.valueOf(wrong));
+        }
+        assertEquals(0, hostedCalls.get(), "no credential that is not an agent token is sent to the hosted service");
+
+        // An agent token is verified as an external agent whatever the override returns.
+        returned[0] = "human_session";
+        String[] agent = {"Bearer ag_at_new_token"};
+        req = request(agent);
+        chain = new MockFilterChain();
+        overriding.apply(true).doFilter(req, new MockHttpServletResponse(), chain);
+        assertNotNull(chain.getRequest());
+        assertEquals(1, hostedCalls.get(), "verified");
+        assertEquals("agent", req.getAttribute("agentadmit.authType"));
+        assertEquals("external_agent", req.getAttribute("agentadmit.callerClass"));
+    }
+
+    /** Where Spring MVC has the request when it dispatches the result of an asynchronous handler. */
+    private static MockHttpServletRequest resultDispatch(MockHttpServletRequest req) throws Exception {
+        req.setAsyncSupported(true);
+        org.springframework.web.context.request.async.WebAsyncManager manager =
+            org.springframework.web.context.request.async.WebAsyncUtils.getAsyncManager(req);
+        manager.setAsyncWebRequest(new org.springframework.web.context.request.async.StandardServletAsyncWebRequest(
+            req, new MockHttpServletResponse()));
+        org.springframework.web.context.request.async.DeferredResult<String> result =
+            new org.springframework.web.context.request.async.DeferredResult<>();
+        manager.startDeferredResultProcessing(result);
+        result.setResult("done");
+        assertTrue(manager.hasConcurrentResult());
+        req.setDispatcherType(jakarta.servlet.DispatcherType.ASYNC);
+        return req;
+    }
+
+    /** Two instances a subclass declares equal. */
+    private static class EqualAgentAdmitFilter extends AgentAdmitFilter {
+        EqualAgentAdmitFilter(IntrospectionClient client) {
+            super(config(), client, r -> "write:payments", AgentAdmitFilter.Options.defaults());
+        }
+        @Override public boolean equals(Object o) { return o instanceof EqualAgentAdmitFilter; }
+        @Override public int hashCode() { return 1; }
+    }
+
+    private static class EqualCallerConsentFilter extends CallerConsentFilter {
+        EqualCallerConsentFilter(IntrospectionClient client) {
+            super(config(), client, null, new CallerConsentFilter.Options(null, null, "write:payments", null, false));
+        }
+        @Override public boolean equals(Object o) { return o instanceof EqualCallerConsentFilter; }
+        @Override public int hashCode() { return 1; }
+    }
+
+    /**
+     * The result dispatch is passed on without a verify only by the INSTANCE
+     * that accepted the call: another instance that equals it by value
+     * verifies.
+     */
+    @Test
+    void anEqualButDistinctInstanceDoesNotOwnAnotherInstancesAcceptance() throws Exception {
+        for (String kind : List.of("AgentAdmitFilter", "CallerConsentFilter")) {
+            Answers first = new Answers(stub(200, OLD_AGENT));
+            Answers second = new Answers(stub(200, OLD_AGENT));
+            Filter accepting = kind.equals("AgentAdmitFilter")
+                ? new EqualAgentAdmitFilter(first) : new EqualCallerConsentFilter(first);
+            Filter other = kind.equals("AgentAdmitFilter")
+                ? new EqualAgentAdmitFilter(second) : new EqualCallerConsentFilter(second);
+            assertEquals(accepting, other, kind + ": equal by value");
+            assertNotSame(accepting, other);
+
+            String[] authorization = {"Bearer ag_at_old_token"};
+            MockHttpServletRequest req = request(authorization);
+            MockFilterChain chain = new MockFilterChain();
+            accepting.doFilter(req, new MockHttpServletResponse(), chain);
+            assertNotNull(chain.getRequest(), kind);
+            assertEquals(1, first.calls.get(), kind);
+
+            resultDispatch(req);
+            accepting.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+            assertEquals(1, first.calls.get(), kind + ": the accepting instance passes its own result dispatch on");
+            other.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+            assertEquals(1, second.calls.get(), kind + ": another instance verifies, equal or not");
+        }
+    }
+
     // ---- J4: the generic error bodies of both filters are JSON ----
 
     @Test

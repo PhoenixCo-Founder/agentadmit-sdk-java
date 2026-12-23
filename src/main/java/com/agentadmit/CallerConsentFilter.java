@@ -85,6 +85,10 @@ public class CallerConsentFilter implements Filter {
 
     private static final Logger logger = LoggerFactory.getLogger(CallerConsentFilter.class);
 
+    /** 2.1.0: the answer when {@link #classifyCaller} contradicts the credential of the request. */
+    static final String INCONSISTENT_CLASS_MESSAGE =
+        "classifyCaller must return human_session or in_app_ai for a request without an AgentAdmit token.";
+
     /**
      * Filter options. All fields are optional; {@link #defaults()} yields a
      * filter that enforces the external-agent path and defers the human path.
@@ -148,6 +152,16 @@ public class CallerConsentFilter implements Filter {
      * check. An {@code ag_at_} bearer token is an external agent; anything
      * else is resolved by {@link Options#classifyNonAgent()} (default:
      * human_session). The class is derived, never self-selected by the caller.
+     *
+     * <p><b>Overriding (2.1.0).</b> {@link #doFilter} reads the agent token
+     * from the credential itself and verifies a request that carries one as
+     * an external agent, whatever an override returns. For a request without
+     * an agent token it calls this method, after it has removed what an
+     * earlier dispatch left on the request, and processes the request as the
+     * class returned: {@code human_session} or {@code in_app_ai}. Any other
+     * result there ({@code external_agent} without a token, {@code null}, an
+     * unknown value) is answered with HTTP 500 {@code server_error}; the
+     * request is not passed on as a human session.
      *
      * @param request the incoming request
      * @return one of the CALLER_CLASS_* constants
@@ -319,7 +333,17 @@ public class CallerConsentFilter implements Filter {
         // classifier that throws leaves none of it, and none of it stays
         // visible beside this class's own decision, granted or refused.
         AgentAdmitFilter.clearVerificationAttributes(httpReq);
-        String callerClass = classifyNonAgentCaller(httpReq);
+        // The public classifier, so a subclass that overrides it still
+        // decides this class (it did before 2.1.0). The request is processed
+        // as the class it returns or not at all: a result that is not one of
+        // the two classes a request without an agent token can have is
+        // refused, not run down the human path under another name.
+        String callerClass = classifyCaller(httpReq);
+        if (!CALLER_CLASS_IN_APP_AI.equals(callerClass) && !CALLER_CLASS_HUMAN_SESSION.equals(callerClass)) {
+            logger.warn("AgentAdmit: classifyCaller returned a class a request without an agent token cannot have; call refused");
+            writeError(httpResp, 500, "server_error", INCONSISTENT_CLASS_MESSAGE);
+            return;
+        }
         httpReq.setAttribute("agentadmit.callerClass", callerClass);
 
         // ── in_app_ai: your own AI code path, gated on the ledger ─────────────

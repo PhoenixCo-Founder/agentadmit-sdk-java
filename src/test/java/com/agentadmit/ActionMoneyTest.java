@@ -1803,8 +1803,12 @@ class ActionMoneyTest {
             // An accepted call behind the same wrapper keeps the handler's own status and body.
             CREATED_INVOKED.set(0);
             Reporting accepted = new Reporting(stub(200, activeWithRow("row_A")));
-            MockHttpServletResponse ok = performThroughFilters("/api/payments", cachingFilter(),
-                new AgentAdmitFilter(config(), accepted, r -> "write:payments", scoped), cachingFilter());
+            AgentAdmitFilter acceptingFilter = new AgentAdmitFilter(config(), accepted, r -> "write:payments", scoped);
+            MockHttpServletResponse ok = switch (where) {
+                case "inside" -> performThroughFilters("/api/payments", acceptingFilter, cachingFilter());
+                case "outside" -> performThroughFilters("/api/payments", cachingFilter(), acceptingFilter);
+                default -> performThroughFilters("/api/payments", cachingFilter(), acceptingFilter, cachingFilter());
+            };
             assertEquals(201, ok.getStatus(), where);
             assertEquals("paid", ok.getContentAsString(), where);
             assertEquals(1, CREATED_INVOKED.get(), where);

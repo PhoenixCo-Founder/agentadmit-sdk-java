@@ -832,6 +832,10 @@ public class AgentAdmitFilter implements Filter {
      * request: an {@code ASYNC} dispatch, a concurrent result on the
      * request's {@code WebAsyncManager}, and the acceptance record equal to
      * this call (same filter, token, method, request URI, query string).
+     * "Same filter" is the same INSTANCE: the record is a Java record, whose
+     * generated {@code equals} would compare the filter with
+     * {@code equals}, and a subclass may define two instances as equal. An
+     * acceptance by another instance is not this one's.
      * Such a pass is passed on without a verify call. Shared with
      * {@link CallerConsentFilter}, so neither filter verifies the result of
      * its own accepted call a second time.
@@ -839,6 +843,7 @@ public class AgentAdmitFilter implements Filter {
     static boolean isResultDispatchOfAcceptedCall(Object filter, HttpServletRequest request, String token) {
         return request.getDispatcherType() == DispatcherType.ASYNC
             && request.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
+            && accepted.filter() == filter
             && rendersConcurrentResult(request)
             && accepted.equals(verifiedCallOf(filter, request, token));
     }
