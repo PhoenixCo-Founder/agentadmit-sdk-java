@@ -66,9 +66,13 @@ import java.util.function.Function;
  * method, request URI and query string). A confirm-each-time confirmation is
  * single-use, so a second verify there would refuse a finished call. Every
  * other dispatch is verified, and every verifying pass first removes the
- * request attributes of an earlier verification. A dispatch classified as
- * in-app AI or human session removes them too: what an agent verification
- * left on the request belongs to another call.
+ * request attributes of an earlier verification. A dispatch without an
+ * agent token removes them too, BEFORE {@code classifyNonAgent} and
+ * {@code resolveDataOwnerId} run: what an earlier dispatch left on the
+ * request (an agent verification, or this filter's decision for another
+ * class) belongs to another call, and neither callback reads it. The class
+ * this pass decided ({@code agentadmit.callerClass}) is published after
+ * that removal.
  */
 public class CallerConsentFilter implements Filter {
 
@@ -149,13 +153,26 @@ public class CallerConsentFilter implements Filter {
      * @return one of the CALLER_CLASS_* constants
      */
     public String classifyCaller(HttpServletRequest request) {
+        if (agentTokenOf(request) != null) {
+            return CALLER_CLASS_EXTERNAL_AGENT;
+        }
+        return classifyNonAgentCaller(request);
+    }
+
+    /** The agent token of this dispatch, or {@code null} when its credential is not one. */
+    private String agentTokenOf(HttpServletRequest request) {
         String auth = request.getHeader("Authorization");
         if (auth != null
                 && auth.length() > 7
                 && auth.substring(0, 7).equalsIgnoreCase("Bearer ")
                 && auth.substring(7).startsWith(config.getTokenPrefixAccess())) {
-            return CALLER_CLASS_EXTERNAL_AGENT;
+            return auth.substring(7);
         }
+        return null;
+    }
+
+    /** The class of a caller without an agent token: the app's callback decides, default human session. */
+    private String classifyNonAgentCaller(HttpServletRequest request) {
         if (options.classifyNonAgent() != null) {
             String cls = options.classifyNonAgent().apply(request);
             if (CALLER_CLASS_IN_APP_AI.equals(cls)) {
@@ -172,13 +189,13 @@ public class CallerConsentFilter implements Filter {
 
         HttpServletRequest httpReq = (HttpServletRequest) request;
         HttpServletResponse httpResp = (HttpServletResponse) response;
-        String callerClass = classifyCaller(httpReq);
-        httpReq.setAttribute("agentadmit.callerClass", callerClass);
+        // 2.1.0: agent token or not is read from the credential FIRST, with
+        // no app callback, so the request can be cleared of an earlier
+        // dispatch's values before any callback of this pass runs.
+        String token = agentTokenOf(httpReq);
 
         // ── external_agent: hosted introspection carries the verdict + scopes ──
-        if (CALLER_CLASS_EXTERNAL_AGENT.equals(callerClass)) {
-            String auth = httpReq.getHeader("Authorization");
-            String token = auth.substring(7);
+        if (token != null) {
 
             // 2.1.0: registered for ASYNC dispatches too, this filter passes
             // on Spring MVC's dispatch of the asynchronous result of the call
@@ -193,16 +210,19 @@ public class CallerConsentFilter implements Filter {
                 return;
             }
 
+            // 2.1.0: a new verification starts here; the request holds
+            // nothing of an earlier dispatch from this point on (no
+            // acceptance, confirmation, audit row, agent, scope, consent or
+            // class attribute), also when this one is refused. The class of
+            // THIS pass is published after the removal.
+            AgentAdmitFilter.clearVerificationAttributes(httpReq);
+            httpReq.setAttribute("agentadmit.callerClass", CALLER_CLASS_EXTERNAL_AGENT);
+
             IntrospectionClient.IntrospectionResult result;
             try {
                 // Declare the exact exercised scope in the same hosted round
                 // trip. consent_first guarantees a denied caller class cannot
                 // learn scope state before this filter returns its consent 403.
-                // 2.1.0: a new verification starts here; the request holds
-                // nothing of an earlier one from this point on (no
-                // acceptance, confirmation, audit row, agent, scope or
-                // consent attribute), also when this one is refused.
-                AgentAdmitFilter.clearVerificationAttributes(httpReq);
                 result = introspectionClient.verify(
                     token,
                     VerifyTelemetry.forConsentFirstRequest(httpReq, options.requiredScope())
@@ -290,12 +310,17 @@ public class CallerConsentFilter implements Filter {
         }
 
         // 2.1.0: this dispatch carries no agent token. Whatever an earlier
-        // dispatch of the same request left of an agent verification (an
-        // internal forward that swapped the credential: confirmation, audit
-        // row, agent, scope, consent verdict, acceptance record) belongs to
-        // another call and another caller class; none of it stays visible
-        // beside this class's own decision, granted or refused.
+        // dispatch of the same request left (an internal forward that
+        // swapped the credential: the confirmation, audit row, agent, scope,
+        // consent verdict, class and acceptance record of an agent
+        // verification, or this filter's decision for another class) belongs
+        // to another call. It is removed BEFORE the app's classifier runs,
+        // so neither classifyNonAgent nor resolveDataOwnerId reads it, a
+        // classifier that throws leaves none of it, and none of it stays
+        // visible beside this class's own decision, granted or refused.
         AgentAdmitFilter.clearVerificationAttributes(httpReq);
+        String callerClass = classifyNonAgentCaller(httpReq);
+        httpReq.setAttribute("agentadmit.callerClass", callerClass);
 
         // ── in_app_ai: your own AI code path, gated on the ledger ─────────────
         if (CALLER_CLASS_IN_APP_AI.equals(callerClass)) {
@@ -365,13 +390,10 @@ public class CallerConsentFilter implements Filter {
         return (owner == null || owner.isEmpty()) ? null : owner;
     }
 
+    /** 2.1.0: the JSON encoder {@link AgentAdmitFilter} uses, with its fallback for a null description. */
     private static void writeError(HttpServletResponse response, int status, String error, String description)
             throws IOException {
-        response.setStatus(status);
-        response.setContentType("application/json;charset=UTF-8");
-        response.getWriter().write(
-            "{\"error\":\"" + error + "\",\"error_description\":\""
-                + description.replace("\"", "\\\"") + "\"}");
+        AgentAdmitFilter.writeError(response, status, error, description);
     }
 
     private static void setOrRemove(HttpServletRequest request, String name, Object value) {

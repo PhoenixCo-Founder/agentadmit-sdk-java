@@ -381,9 +381,11 @@ public class AgentAdmitFilter implements Filter {
      * those nor code that runs after a refused pass (a forward that came
      * back refused) reads the confirmation, audit row, agent, scope or
      * consent verdict of an earlier verification of the same request as
-     * this one's. ({@code agentadmit.consent} is written by
-     * {@link CallerConsentFilter} only; this filter removes it and writes
-     * none.)
+     * this one's. ({@code agentadmit.consent} and
+     * {@code agentadmit.callerClass} are written by
+     * {@link CallerConsentFilter} only; this filter removes them and writes
+     * neither. {@link CallerConsentFilter} publishes its own class AFTER it
+     * has cleared.)
      */
     private static final String[] VERIFICATION_ATTRIBUTES = {
         VERIFIED_CALL_ATTRIBUTE,
@@ -393,13 +395,43 @@ public class AgentAdmitFilter implements Filter {
         "agentadmit.designatedAgent", "agentadmit.agentReported",
         DECLARED_SCOPE_ATTRIBUTE, ACTION_BODY_SCOPES_ATTRIBUTE, ACTION_MONEY_SENT_ATTRIBUTE,
         ROUTE_SCOPE_ATTRIBUTE, ACTION_MONEY_ERROR_ATTRIBUTE,
-        "agentadmit.consent",
+        "agentadmit.consent", "agentadmit.callerClass",
     };
+
+    /**
+     * The three names of {@link #VERIFICATION_ATTRIBUTES} that
+     * {@link CallerConsentFilter} also writes for a caller WITHOUT an agent
+     * token (its decision for a human session or in-app AI). Every other
+     * name is written for an agent call only.
+     */
+    private static final java.util.Set<String> NON_AGENT_DECISION_ATTRIBUTES =
+        java.util.Set.of("agentadmit.authType", "agentadmit.consent", "agentadmit.callerClass");
 
     static void clearVerificationAttributes(HttpServletRequest request) {
         for (String name : VERIFICATION_ATTRIBUTES) {
             request.removeAttribute(name);
         }
+    }
+
+    /**
+     * 2.1.0: true when the request holds anything an AGENT call left on it:
+     * {@code agentadmit.authType} {@code agent}, the external-agent caller
+     * class, or any attribute only an agent pass writes (accepted or
+     * refused). A decision {@link CallerConsentFilter} made for a human
+     * session or in-app AI is not agent state.
+     */
+    static boolean holdsAgentState(HttpServletRequest request) {
+        if ("agent".equals(request.getAttribute("agentadmit.authType"))
+                || CallerConsentFilter.CALLER_CLASS_EXTERNAL_AGENT.equals(
+                    request.getAttribute("agentadmit.callerClass"))) {
+            return true;
+        }
+        for (String name : VERIFICATION_ATTRIBUTES) {
+            if (!NON_AGENT_DECISION_ATTRIBUTES.contains(name) && request.getAttribute(name) != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
@@ -510,7 +542,15 @@ public class AgentAdmitFilter implements Filter {
      * removes every {@code agentadmit.*} attribute an earlier verification
      * of the same request wrote, so its resolver and callbacks read none of
      * them and a refused pass leaves none behind. The result dispatch
-     * described above verifies nothing and keeps them.
+     * described above verifies nothing and keeps them. A pass over a request
+     * WITHOUT an AgentAdmit token (a forward that removed or swapped the
+     * credential, a wrapper earlier in the chain that did) removes them too
+     * when the request still holds anything of an agent call, so a
+     * {@code @RequireScope} handler behind it answers 401 and does not run on
+     * the earlier call's verification. A decision {@link CallerConsentFilter}
+     * made for a human session or in-app AI is left in place: this filter
+     * cannot tell one made earlier in the same dispatch from one made in an
+     * earlier dispatch, and it decides nothing for a caller without a token.
      *
      * <p><b>Outcome reporting and async (2.1.0).</b> With outcome reporting
      * on, a call that will be reported goes down the chain in a request
@@ -735,15 +775,23 @@ public class AgentAdmitFilter implements Filter {
                 writeError((HttpServletResponse) response, 500, "server_error", e.getMessage());
                 return;
             } catch (AgentAdmitException e) {
-                HttpServletResponse httpResp = (HttpServletResponse) response;
-                httpResp.setStatus(e.getStatusCode());
-                httpResp.setContentType("application/json;charset=UTF-8");
-                httpResp.getWriter().write(
-                    "{\"error\":\"" + (e.getStatusCode() == 401 ? "invalid_token" : "introspection_failed") +
-                    "\",\"error_description\":\"" + e.getMessage().replace("\"", "\\\"") + "\"}"
-                );
+                // 2.1.0: built by the JSON encoder (a hosted description
+                // with a line break or a backslash stays valid JSON), with a
+                // fallback for a description the hosted service sent as null.
+                writeError((HttpServletResponse) response, e.getStatusCode(),
+                    e.getStatusCode() == 401 ? "invalid_token" : "introspection_failed",
+                    e.getMessage() != null ? e.getMessage() : NO_DESCRIPTION_FALLBACK);
                 return;
             }
+        } else if (holdsAgentState(httpReq)) {
+            // 2.1.0: this pass carries no agent token, and the request still
+            // holds what an agent call left on it (a forward that removed or
+            // swapped the credential; a wrapper earlier in the chain that
+            // did). That belongs to another call: with it in place a
+            // @RequireScope handler behind this pass would run on the earlier
+            // call's agent, scope, confirmation and money markers. Removed
+            // before the chain, so the handler answers 401 for this call.
+            clearVerificationAttributes(httpReq);
         }
 
         chain.doFilter(request, response);
@@ -863,11 +911,19 @@ public class AgentAdmitFilter implements Filter {
         else request.setAttribute(name, value);
     }
 
-    private static void writeError(HttpServletResponse response, int status, String error, String description)
+    /**
+     * 2.1.0: the description answered when the hosted service refused a
+     * token and sent its {@code error_description} as JSON null (the text
+     * {@link IntrospectionClient} uses when the field is missing).
+     */
+    static final String NO_DESCRIPTION_FALLBACK = "Token validation failed";
+
+    /** The one writer of both filters' error bodies: a JSON encoder, never string concatenation. */
+    static void writeError(HttpServletResponse response, int status, String error, String description)
             throws IOException {
         java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
         out.put("error", error);
-        out.put("error_description", description);
+        out.put("error_description", description != null ? description : NO_DESCRIPTION_FALLBACK);
         response.setStatus(status);
         response.setContentType("application/json;charset=UTF-8");
         response.getWriter().write(JSON.writeValueAsString(out));
