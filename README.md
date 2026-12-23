@@ -358,7 +358,9 @@ method, path and query string as the call this filter was the last to
 accept on the request. A second verify would find a confirm-each-time
 confirmation already used. Nothing is reported for that pass. Every other
 `ASYNC` dispatch, including one your own code makes with
-`AsyncContext.dispatch`, is verified like a new call.
+`AsyncContext.dispatch`, is verified like a new call. `CallerConsentFilter`
+treats the result dispatch of an external agent's call it accepted the same
+way.
 
 ## Confirm Each Time (Exercise-Time Human Confirmation)
 

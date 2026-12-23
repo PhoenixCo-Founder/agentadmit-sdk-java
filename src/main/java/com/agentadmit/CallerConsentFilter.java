@@ -57,6 +57,16 @@ import java.util.function.Function;
  * your own authorization to judge. The external_agent path is always
  * authenticated (hosted introspection); the in_app_ai path always evaluates
  * the ledger.
+ *
+ * <p><b>Dispatcher types (2.1.0).</b> Registered for {@code ASYNC}
+ * dispatches as well as {@code REQUEST}, the filter passes on, without a
+ * second verify call or consent check, the dispatch in which Spring MVC
+ * renders the result of an asynchronous handler for the external-agent call
+ * this same filter was the last to accept on the request (same token,
+ * method, request URI and query string). A confirm-each-time confirmation is
+ * single-use, so a second verify there would refuse a finished call. Every
+ * other dispatch is verified, and every verifying pass first removes the
+ * request attributes of an earlier verification.
  */
 public class CallerConsentFilter implements Filter {
 
@@ -168,6 +178,19 @@ public class CallerConsentFilter implements Filter {
             String auth = httpReq.getHeader("Authorization");
             String token = auth.substring(7);
 
+            // 2.1.0: registered for ASYNC dispatches too, this filter passes
+            // on Spring MVC's dispatch of the asynchronous result of the call
+            // it was itself the last to accept on this request: no verify
+            // (a confirm-each-time confirmation is single-use, and a replay
+            // refusal would replace the result of a finished call), no
+            // consent check, the attributes of the accepted call kept. The
+            // same check AgentAdmitFilter makes; every other dispatch is
+            // verified.
+            if (AgentAdmitFilter.isResultDispatchOfAcceptedCall(this, httpReq, token)) {
+                chain.doFilter(request, response);
+                return;
+            }
+
             IntrospectionClient.IntrospectionResult result;
             try {
                 // Declare the exact exercised scope in the same hosted round
@@ -178,7 +201,6 @@ public class CallerConsentFilter implements Filter {
                 // acceptance, confirmation, audit row, agent, scope or
                 // consent attribute), also when this one is refused.
                 AgentAdmitFilter.clearVerificationAttributes(httpReq);
-                httpReq.removeAttribute("agentadmit.consent");
                 result = introspectionClient.verify(
                     token,
                     VerifyTelemetry.forConsentFirstRequest(httpReq, options.requiredScope())
@@ -257,6 +279,10 @@ public class CallerConsentFilter implements Filter {
             httpReq.removeAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE);
             httpReq.removeAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE);
             httpReq.setAttribute("agentadmit.consent", consent);
+            // Accepted (token, consent and scope): the record that lets the
+            // result dispatch of this same call pass without a second verify.
+            httpReq.setAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE,
+                AgentAdmitFilter.verifiedCallOf(this, httpReq, token));
             chain.doFilter(request, response);
             return;
         }

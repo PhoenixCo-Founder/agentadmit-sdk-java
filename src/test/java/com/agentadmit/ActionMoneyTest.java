@@ -1583,4 +1583,296 @@ class ActionMoneyTest {
         assertEquals(0, CREATED_INVOKED.get());
         assertEquals(List.of(), client.reported, "never reported as executed");
     }
+
+    // ---- Second read 12 ----
+
+    private static final String ACCEPTED_WITH_CONSENT =
+        "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true},"
+            + "\"consent\":{\"caller_class\":\"external_agent\",\"granted\":true,\"source\":\"setting\"}}";
+
+    private static final String REPLAY_DENIAL = "{\"active\":false,\"error\":\"invalid_token\"}";
+
+    /** Answers the verify calls in order; the last answer repeats. */
+    private static class Sequence extends Reporting {
+        private final java.util.ArrayDeque<HttpResponse<String>> answers = new java.util.ArrayDeque<>();
+        @SafeVarargs
+        Sequence(HttpResponse<String>... responses) {
+            super(responses[0]);
+            answers.addAll(List.of(responses));
+        }
+        @Override HttpResponse<String> sendIntrospectionRequest(String t, VerifyTelemetry v) {
+            super.sendIntrospectionRequest(t, v);
+            return answers.size() > 1 ? answers.poll() : answers.peek();
+        }
+    }
+
+    private static CallerConsentFilter consentFilter(IntrospectionClient client) {
+        return new CallerConsentFilter(config(), client, null,
+            new CallerConsentFilter.Options(null, null, "write:payments", null, false));
+    }
+
+    /**
+     * CallerConsentFilter mapped to REQUEST and ASYNC, through Spring MVC's
+     * own async redispatch: the first verify spends the confirmation, a
+     * second one would be a replay refusal. One verify, the result rendered,
+     * the accepted call's attributes kept.
+     */
+    @Test
+    void callerConsentFilterDoesNotVerifyTheResultDispatchOfItsOwnAcceptedCall() throws Exception {
+        for (String path : List.of("/api/payments", "/api/deferred")) {
+            Sequence client = new Sequence(stub(200, ACCEPTED_WITH_CONSENT), stub(401, REPLAY_DENIAL));
+            org.springframework.test.web.servlet.MockMvc mvc =
+                org.springframework.test.web.servlet.setup.MockMvcBuilders
+                    .standaloneSetup(new AsyncPaymentsController()).addFilters(consentFilter(client)).build();
+            org.springframework.test.web.servlet.MvcResult started = mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                    .header("Authorization", "Bearer ag_at_dummy_token")
+                    .contentType("application/json").content("{}")).andReturn();
+            assertTrue(started.getRequest().isAsyncStarted(), path + ": the handler went asynchronous");
+            assertEquals(1, client.bodies.size());
+            started.getAsyncResult(5000);
+            org.springframework.test.web.servlet.MvcResult done = mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(started)).andReturn();
+            assertEquals(jakarta.servlet.DispatcherType.ASYNC, done.getRequest().getDispatcherType());
+            assertEquals(200, done.getResponse().getStatus(), path + ": the finished result is not replaced by a refusal");
+            assertEquals(path.equals("/api/payments") ? "paid" : "deferred", done.getResponse().getContentAsString());
+            assertEquals(1, client.bodies.size(), path + ": the result's dispatch is not verified a second time");
+            assertEquals("row_A", done.getRequest().getAttribute("agentadmit.auditRowId"), path);
+            assertNotNull(done.getRequest().getAttribute("agentadmit.actionConfirmation"), path);
+            assertNotNull(done.getRequest().getAttribute("agentadmit.consent"), path);
+        }
+    }
+
+    @Test
+    void callerConsentFilterVerifiesEveryOtherAsyncDispatch() throws Exception {
+        // The same call, its result being rendered: passed on, nothing verified.
+        Sequence same = new Sequence(stub(200, ACCEPTED_WITH_CONSENT), stub(401, REPLAY_DENIAL));
+        CallerConsentFilter filter = consentFilter(same);
+        MockHttpServletRequest req = post("{}");
+        filter.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+        MockFilterChain passed = new MockFilterChain();
+        filter.doFilter(resultDispatch(req), new MockHttpServletResponse(), passed);
+        assertSame(req, passed.getRequest());
+        assertEquals(1, same.bodies.size());
+
+        // The app's own AsyncContext.dispatch: no MVC result pending, verified (and refused here).
+        Sequence own = new Sequence(stub(200, ACCEPTED_WITH_CONSENT), stub(401, REPLAY_DENIAL));
+        CallerConsentFilter ownFilter = consentFilter(own);
+        MockHttpServletRequest redispatched = post("{}");
+        ownFilter.doFilter(redispatched, new MockHttpServletResponse(), new MockFilterChain());
+        redispatched.setDispatcherType(jakarta.servlet.DispatcherType.ASYNC);
+        MockFilterChain refused = new MockFilterChain();
+        MockHttpServletResponse refusedResp = new MockHttpServletResponse();
+        ownFilter.doFilter(redispatched, refusedResp, refused);
+        assertEquals(2, own.bodies.size(), "an ASYNC dispatch without a pending MVC result is a new call");
+        assertNull(refused.getRequest());
+        assertEquals(401, refusedResp.getStatus());
+        assertNull(redispatched.getAttribute("agentadmit.auditRowId"), "the refused pass leaves no accepted row");
+
+        // Another query string, another path, another token: each verified.
+        for (String change : List.of("query", "path", "token")) {
+            Sequence client = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+            CallerConsentFilter f = consentFilter(client);
+            MockHttpServletRequest call = post("{}");
+            call.setQueryString("payee=alex");
+            f.doFilter(call, new MockHttpServletResponse(), new MockFilterChain());
+            if (change.equals("query")) call.setQueryString("payee=sam");
+            if (change.equals("path")) call.setRequestURI("/api/records");
+            if (change.equals("token")) {
+                call.removeHeader("Authorization");
+                call.addHeader("Authorization", "Bearer ag_at_other_token");
+            }
+            f.doFilter(resultDispatch(call), new MockHttpServletResponse(), new MockFilterChain());
+            assertEquals(2, client.bodies.size(), change);
+        }
+
+        // A record one filter wrote never matches the other, in either direction.
+        Sequence consentSide = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+        Sequence filterSide = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+        MockHttpServletRequest first = post("{}");
+        new AgentAdmitFilter(config(), filterSide, r -> "write:payments", AgentAdmitFilter.Options.defaults())
+            .doFilter(first, new MockHttpServletResponse(), new MockFilterChain());
+        consentFilter(consentSide).doFilter(resultDispatch(first), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(1, consentSide.bodies.size(), "AgentAdmitFilter's acceptance is not CallerConsentFilter's");
+        MockHttpServletRequest second = post("{}");
+        Sequence consentFirst = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+        Sequence filterSecond = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+        consentFilter(consentFirst).doFilter(second, new MockHttpServletResponse(), new MockFilterChain());
+        new AgentAdmitFilter(config(), filterSecond, r -> "write:payments", AgentAdmitFilter.Options.defaults())
+            .doFilter(resultDispatch(second), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(1, filterSecond.bodies.size(), "CallerConsentFilter's acceptance is not AgentAdmitFilter's");
+        // Two CallerConsentFilter instances do not share one either.
+        MockHttpServletRequest third = post("{}");
+        Sequence one = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+        Sequence two = new Sequence(stub(200, ACCEPTED_WITH_CONSENT));
+        consentFilter(one).doFilter(third, new MockHttpServletResponse(), new MockFilterChain());
+        consentFilter(two).doFilter(resultDispatch(third), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(1, two.bodies.size());
+
+        // Accepted by the hosted service but refused here (scope not granted):
+        // no acceptance is recorded, so the result dispatch is verified.
+        String noScope = ACCEPTED_WITH_CONSENT.replace("write:payments", "read:things");
+        Sequence unscoped = new Sequence(stub(200, noScope));
+        CallerConsentFilter unscopedFilter = consentFilter(unscoped);
+        MockHttpServletRequest denied = post("{}");
+        MockHttpServletResponse deniedResp = new MockHttpServletResponse();
+        unscopedFilter.doFilter(denied, deniedResp, new MockFilterChain());
+        assertEquals(403, deniedResp.getStatus());
+        assertNull(denied.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE));
+        unscopedFilter.doFilter(resultDispatch(denied), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(2, unscoped.bodies.size());
+    }
+
+    private static org.springframework.mock.web.MockHttpServletResponse performThroughFilters(
+            String path, jakarta.servlet.Filter... filters) throws Exception {
+        org.springframework.test.web.servlet.MockMvc mvc =
+            org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(behindTheAspect(new CreatedController())).addFilters(filters).build();
+        return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+            .header("Authorization", "Bearer ag_at_dummy_token")
+            .contentType("application/json").content("{}")).andReturn().getResponse();
+    }
+
+    /** As Spring's ShallowEtagHeaderFilter and logging filters do: cache the body, copy it after the chain. */
+    private static jakarta.servlet.Filter cachingFilter() {
+        return (rq, rs, chain) -> {
+            org.springframework.web.util.ContentCachingResponseWrapper wrapper =
+                new org.springframework.web.util.ContentCachingResponseWrapper(
+                    (jakarta.servlet.http.HttpServletResponse) rs);
+            chain.doFilter(rq, wrapper);
+            wrapper.copyBodyToResponse();
+        };
+    }
+
+    /** A buffering response this SDK does not know: its flush commits nothing. */
+    private static jakarta.servlet.Filter lazyFlushFilter() {
+        return (rq, rs, chain) -> chain.doFilter(rq,
+            new jakarta.servlet.http.HttpServletResponseWrapper((jakarta.servlet.http.HttpServletResponse) rs) {
+                @Override public void flushBuffer() { }
+            });
+    }
+
+    /**
+     * A refusal by the scope aspect behind a response wrapper whose flush
+     * commits nothing: the handler's @ResponseStatus must still not turn it
+     * into a success.
+     */
+    @Test
+    void aRefusalByTheAspectStaysARefusalBehindABufferingResponse() throws Exception {
+        AgentAdmitFilter.Options scoped = AgentAdmitFilter.Options.withOutcomeReporting()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        String failed = "row_A:" + IntrospectionClient.Outcome.FAILED.name();
+        String otherScope = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"read:things\"],\"audit_row_id\":\"row_A\"}";
+
+        // Spring's ContentCachingResponseWrapper inside our filter, outside it, and twice.
+        for (String where : List.of("inside", "outside", "twice")) {
+            for (String path : List.of("/api/payments", "/api/payments/quiet")) {
+                // The 500: the lookup before dispatch found nothing.
+                CREATED_INVOKED.set(0);
+                Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+                AgentAdmitFilter filter = new AgentAdmitFilter(config(), client, r -> null, scoped);
+                MockHttpServletResponse resp = switch (where) {
+                    case "inside" -> performThroughFilters(path, filter, cachingFilter());
+                    case "outside" -> performThroughFilters(path, cachingFilter(), filter);
+                    default -> performThroughFilters(path, cachingFilter(), filter, cachingFilter());
+                };
+                assertEquals(500, resp.getStatus(), where + " " + path);
+                assertEquals("server_error", json(resp).get("error"), where + " " + path);
+                assertEquals(0, CREATED_INVOKED.get(), where + " " + path + ": the handler does not run");
+                assertEquals(List.of(failed), client.reported, where + " " + path);
+
+                // The 403: a token without the scope.
+                client = new Reporting(stub(200, otherScope));
+                filter = new AgentAdmitFilter(config(), client, r -> "write:payments",
+                    AgentAdmitFilter.Options.withOutcomeReporting());
+                resp = switch (where) {
+                    case "inside" -> performThroughFilters(path, filter, cachingFilter());
+                    case "outside" -> performThroughFilters(path, cachingFilter(), filter);
+                    default -> performThroughFilters(path, cachingFilter(), filter, cachingFilter());
+                };
+                assertEquals(403, resp.getStatus(), where + " " + path);
+                assertEquals("insufficient_scope", json(resp).get("error"), where + " " + path);
+                assertEquals(List.of("read:things"), json(resp).get("granted_scopes"));
+                assertEquals(0, CREATED_INVOKED.get(), where + " " + path);
+                assertEquals(List.of(failed), client.reported, where + " " + path);
+            }
+            // An accepted call behind the same wrapper keeps the handler's own status and body.
+            CREATED_INVOKED.set(0);
+            Reporting accepted = new Reporting(stub(200, activeWithRow("row_A")));
+            MockHttpServletResponse ok = performThroughFilters("/api/payments", cachingFilter(),
+                new AgentAdmitFilter(config(), accepted, r -> "write:payments", scoped), cachingFilter());
+            assertEquals(201, ok.getStatus(), where);
+            assertEquals("paid", ok.getContentAsString(), where);
+            assertEquals(1, CREATED_INVOKED.get(), where);
+            assertEquals(List.of("row_A:" + IntrospectionClient.Outcome.EXECUTED.name()), accepted.reported);
+        }
+
+        // A buffering response of another kind: the refusal cannot be
+        // committed, so it ends MVC's success path as an exception. The
+        // status is the refusal's, the handler does not run, nothing is
+        // reported as executed.
+        for (String path : List.of("/api/payments", "/api/payments/quiet")) {
+            CREATED_INVOKED.set(0);
+            Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+            MockHttpServletResponse resp = performThroughFilters(path,
+                new AgentAdmitFilter(config(), client, r -> null, scoped), lazyFlushFilter());
+            assertEquals(500, resp.getStatus(), path);
+            assertEquals(ScopeEnforcementAspect.UNCOMMITTED_REFUSAL_REASON, resp.getErrorMessage(), path);
+            assertEquals("", resp.getContentAsString(), path + ": the half-written refusal body is taken back");
+            assertEquals(0, CREATED_INVOKED.get(), path);
+            assertEquals(List.of(failed), client.reported, path);
+
+            client = new Reporting(stub(200, otherScope));
+            resp = performThroughFilters(path, lazyFlushFilter(),
+                new AgentAdmitFilter(config(), client, r -> "write:payments",
+                    AgentAdmitFilter.Options.withOutcomeReporting()));
+            assertEquals(403, resp.getStatus(), path);
+            assertEquals(0, CREATED_INVOKED.get(), path);
+            assertEquals(List.of(failed), client.reported, path);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneak(Throwable t) throws E { throw (E) t; }
+
+    /** A checked exception out of a callback that declares none (Kotlin, or a generic throw). */
+    @Test
+    void aCheckedExceptionFromACallbackIsHandledLikeAnyOther() throws Exception {
+        java.io.IOException boom = new java.io.IOException("ledger file unreadable");
+        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        MockHttpServletRequest req = post("{}");
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+        filter(client, AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> {
+            ActionMoneyTest.<RuntimeException>sneak(boom);
+            return null;
+        })).doFilter(req, resp, chain);
+        assertEquals(500, resp.getStatus());
+        assertEquals("server_error", json(resp).get("error"));
+        assertEquals(AgentAdmitException.ActionMoneyOptionError.MESSAGE, json(resp).get("error_description"));
+        assertFalse(resp.getContentAsString().contains("ledger file"));
+        assertEquals(0, client.bodies.size(), "no verify call");
+        assertNull(chain.getRequest());
+        assertSame(boom, ((AgentAdmitException.ActionMoneyOptionError)
+            req.getAttribute(AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE)).getAppError());
+
+        // The summary and the resolver are telemetry: the call goes on without them.
+        Capturing summaryClient = new Capturing(stub(200, ACTIVE_BODY));
+        MockFilterChain summaryChain = new MockFilterChain();
+        new AgentAdmitFilter(config(), summaryClient, r -> {
+            ActionMoneyTest.<RuntimeException>sneak(boom);
+            return null;
+        }, AgentAdmitFilter.Options.withActionSummary((r, b) -> {
+            ActionMoneyTest.<RuntimeException>sneak(boom);
+            return null;
+        })).doFilter(post("{}"), new MockHttpServletResponse(), summaryChain);
+        assertNotNull(summaryChain.getRequest(), "the call goes on");
+        assertEquals(1, summaryClient.bodies.size());
+        assertFalse(summaryClient.bodies.get(0).containsKey("action_summary"));
+        assertFalse(summaryClient.bodies.get(0).containsKey("scope_used"));
+    }
 }

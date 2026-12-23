@@ -18,13 +18,23 @@ import java.util.List;
  * {@link RequirePresence} and enforces human-presence verification on the
  * validated connection.
  *
- * <p>A refusal is written and committed (2.1.0), so the status and body the
- * caller reads are the refusal's own even when the handler method carries
+ * <p>A refusal stays a refusal (2.1.0) even when the handler method carries
  * {@code @ResponseStatus}, which Spring MVC applies after the method
- * returns. One case is left: a {@code @ResponseStatus} with a
- * {@code reason} makes Spring call {@code sendError} on the committed
- * response, which throws {@code IllegalStateException}; the caller still
- * receives the refusal and the handler does not run.
+ * returns. The refusal is written and flushed, which commits it on a plain
+ * response. Behind Spring's {@code ContentCachingResponseWrapper} (the
+ * {@code ShallowEtagHeaderFilter}, logging filters), whose flush does
+ * nothing, the body cached so far is copied to the wrapped response and
+ * committed there; a filter that reads the cached body afterwards finds it
+ * empty for a refused call. Behind any other response that is still not
+ * committed after the flush, the advice throws a
+ * {@code ResponseStatusException} with the refusal's status instead of
+ * returning, so the handler's success status is never applied: the status is
+ * then answered by Spring's exception handling ({@code sendError}, without
+ * the JSON body), or by the app's own handler for that exception. One more
+ * case: a {@code @ResponseStatus} with a {@code reason} makes Spring call
+ * {@code sendError} on the committed response, which throws
+ * {@code IllegalStateException}; the caller still receives the refusal and
+ * the handler does not run.
  */
 @Aspect
 @Component
@@ -151,12 +161,23 @@ public class ScopeEnforcementAspect {
         return joinPoint.proceed();
     }
 
+    /** The reason of the exception a refusal ends in when it cannot be committed. */
+    static final String UNCOMMITTED_REFUSAL_REASON = "AgentAdmit refused this call.";
+
     /**
      * Write a refusal and COMMIT it. Spring MVC applies a handler method's
      * own {@code @ResponseStatus} after the method returns, and this advice
      * returns in the handler's place: uncommitted, a refusal on a handler
      * annotated {@code @ResponseStatus(CREATED)} left as 201. A committed
      * response keeps the status and body written here.
+     *
+     * <p>{@code flushBuffer()} commits a plain response. Spring's
+     * {@code ContentCachingResponseWrapper} ignores it, so each such wrapper
+     * around the response has its cached body copied to the response it
+     * wraps, which commits it. A response still uncommitted after that sits
+     * behind a buffer this code does not know: the refusal is taken back out
+     * of the buffer and thrown as a {@code ResponseStatusException}, because
+     * returning would let MVC apply the handler's success status.
      */
     private Object refuse(int status, String contentType, String body) throws java.io.IOException {
         HttpServletResponse response = getCurrentResponse();
@@ -164,6 +185,25 @@ public class ScopeEnforcementAspect {
         response.setContentType(contentType);
         response.getWriter().write(body);
         response.flushBuffer();
+        jakarta.servlet.ServletResponse layer = response;
+        while (!response.isCommitted() && layer != null) {
+            org.springframework.web.util.ContentCachingResponseWrapper caching =
+                org.springframework.web.util.WebUtils.getNativeResponse(
+                    layer, org.springframework.web.util.ContentCachingResponseWrapper.class);
+            if (caching == null) break;
+            caching.copyBodyToResponse();
+            layer = caching.getResponse();
+        }
+        if (!response.isCommitted()) {
+            try {
+                response.resetBuffer();
+            } catch (IllegalStateException e) {
+                // committed after all: the refusal is on its way as written
+                return null;
+            }
+            throw new org.springframework.web.server.ResponseStatusException(
+                status, UNCOMMITTED_REFUSAL_REASON, null);
+        }
         return null;
     }
 

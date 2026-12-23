@@ -353,7 +353,9 @@ public class AgentAdmitFilter implements Filter {
     /**
      * 2.1.0: the call the LAST accepted AgentAdmit verify on a request was
      * for: which filter, who (a digest of the token, never the token) and
-     * what (method, request URI, query string). The scope is not part of it:
+     * what (method, request URI, query string). The filter is this filter
+     * or a {@link CallerConsentFilter}: a record one filter wrote never
+     * matches another. The scope is not part of it:
      * it is a function of that same request, and a resolver that reads the
      * body could not resolve it again once the body is consumed. One record
      * per request, under
@@ -362,7 +364,7 @@ public class AgentAdmitFilter implements Filter {
      * never outlives the verification the shared {@code agentadmit.*}
      * attributes belong to.
      */
-    private record VerifiedCall(AgentAdmitFilter filter, String tokenDigest, String method,
+    private record VerifiedCall(Object filter, String tokenDigest, String method,
                                 String requestUri, String queryString) { }
 
     /**
@@ -377,8 +379,11 @@ public class AgentAdmitFilter implements Filter {
      * of this filter or of {@link CallerConsentFilter} removes them all
      * BEFORE its resolver, its callbacks and its verify call run, so neither
      * those nor code that runs after a refused pass (a forward that came
-     * back refused) reads the confirmation, audit row, agent or scope of an
-     * earlier verification of the same request as this one's.
+     * back refused) reads the confirmation, audit row, agent, scope or
+     * consent verdict of an earlier verification of the same request as
+     * this one's. ({@code agentadmit.consent} is written by
+     * {@link CallerConsentFilter} only; this filter removes it and writes
+     * none.)
      */
     private static final String[] VERIFICATION_ATTRIBUTES = {
         VERIFIED_CALL_ATTRIBUTE,
@@ -388,6 +393,7 @@ public class AgentAdmitFilter implements Filter {
         "agentadmit.designatedAgent", "agentadmit.agentReported",
         DECLARED_SCOPE_ATTRIBUTE, ACTION_BODY_SCOPES_ATTRIBUTE, ACTION_MONEY_SENT_ATTRIBUTE,
         ROUTE_SCOPE_ATTRIBUTE, ACTION_MONEY_ERROR_ATTRIBUTE,
+        "agentadmit.consent",
     };
 
     static void clearVerificationAttributes(HttpServletRequest request) {
@@ -559,10 +565,7 @@ public class AgentAdmitFilter implements Filter {
             // verify, no body read, no report. Decided before the body is
             // touched and without the resolver: the body was read on the
             // first pass, and a resolver may need it.
-            if (httpReq.getDispatcherType() == DispatcherType.ASYNC
-                    && httpReq.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
-                    && rendersConcurrentResult(httpReq)
-                    && accepted.equals(verifiedCall(httpReq, token))) {
+            if (isResultDispatchOfAcceptedCall(this, httpReq, token)) {
                 chain.doFilter(request, response);
                 return;
             }
@@ -629,7 +632,10 @@ public class AgentAdmitFilter implements Filter {
             if (bodyRoute && options.actionMoney() != null) {
                 try {
                     money = options.actionMoney().money(httpReq, body.clone());
-                } catch (RuntimeException e) {
+                } catch (Exception e) {
+                    // Exception, not RuntimeException: a provider written in
+                    // Kotlin (or one that throws through a generic) can let a
+                    // checked exception out of a method that declares none.
                     logger.warn("AgentAdmit: action money provider failed ({}); call refused",
                         e.getClass().getName());
                     httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
@@ -697,7 +703,7 @@ public class AgentAdmitFilter implements Filter {
                 ownAuditRowId = result.auditRowId();
                 // Accepted: Spring MVC's result dispatch of this same call
                 // is not verified again (see the dispatcher-types note above).
-                httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCall(original, token));
+                httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCallOf(this, original, token));
                 // A call this pass will report: what goes down the chain
                 // remembers a startAsync (the body wrapper already does).
                 if (tracking == null && options.reportOutcomeAfterResponse()
@@ -761,10 +767,32 @@ public class AgentAdmitFilter implements Filter {
         }
     }
 
-    private VerifiedCall verifiedCall(HttpServletRequest request, String token) {
-        return new VerifiedCall(this,
+    /**
+     * The acceptance record of {@code filter} for this call, to be stored
+     * under {@link #VERIFIED_CALL_ATTRIBUTE} once the filter has accepted it.
+     * Shared with {@link CallerConsentFilter}.
+     */
+    static Object verifiedCallOf(Object filter, HttpServletRequest request, String token) {
+        return new VerifiedCall(filter,
             VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
             request.getMethod(), request.getRequestURI(), request.getQueryString());
+    }
+
+    /**
+     * True when this pass is Spring MVC's dispatch of the asynchronous result
+     * of the call {@code filter} itself was the last to accept on the
+     * request: an {@code ASYNC} dispatch, a concurrent result on the
+     * request's {@code WebAsyncManager}, and the acceptance record equal to
+     * this call (same filter, token, method, request URI, query string).
+     * Such a pass is passed on without a verify call. Shared with
+     * {@link CallerConsentFilter}, so neither filter verifies the result of
+     * its own accepted call a second time.
+     */
+    static boolean isResultDispatchOfAcceptedCall(Object filter, HttpServletRequest request, String token) {
+        return request.getDispatcherType() == DispatcherType.ASYNC
+            && request.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
+            && rendersConcurrentResult(request)
+            && accepted.equals(verifiedCallOf(filter, request, token));
     }
 
     /**
@@ -824,7 +852,7 @@ public class AgentAdmitFilter implements Filter {
         if (summary == null) return null;
         try {
             return summary.describe(request, body == null ? new byte[0] : body.clone());
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             logger.debug("AgentAdmit: action summary failed; omitting from telemetry", e);
             return null;
         }
@@ -854,7 +882,7 @@ public class AgentAdmitFilter implements Filter {
         if (scopeResolver == null) return null;
         try {
             return scopeResolver.resolveRequiredScope(request);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             logger.debug("AgentAdmit: scope_used resolution failed; omitting from telemetry", e);
             return null;
         }
