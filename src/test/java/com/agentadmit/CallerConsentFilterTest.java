@@ -527,4 +527,43 @@ class CallerConsentFilterTest {
             assertNull(again.getAttribute(name), name + " of the first pass is gone");
         }
     }
+
+    /** Second read 11: a refused pass of this filter leaves nothing of an earlier verification. */
+    @Test
+    void aRefusedPassAfterAnAgentAdmitFilterPassLeavesNothingOfThatPass() throws Exception {
+        String first = "{\"active\":true,\"user_id\":\"user_0\",\"connection_id\":\"conn_0\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true}}";
+        String consentDenied = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"read:things\"],\"consent\":{\"granted\":false}}";
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        java.util.Map<String, HttpResponse<String>> refusals = new java.util.LinkedHashMap<>();
+        refusals.put("unknown token", stubResponse(401, "{\"active\":false,\"error\":\"invalid_token\"}"));
+        refusals.put("consent not granted", stubResponse(200, consentDenied));
+        for (java.util.Map.Entry<String, HttpResponse<String>> entry : refusals.entrySet()) {
+            MockFilterChain firstChain = new MockFilterChain();
+            new AgentAdmitFilter(configWith(), new OneResponseIntrospectionClient(stubResponse(200, first)),
+                r -> "write:payments", options)
+                .doFilter(agentRequest(), new MockHttpServletResponse(), firstChain);
+            jakarta.servlet.http.HttpServletRequest passed =
+                (jakarta.servlet.http.HttpServletRequest) firstChain.getRequest();
+            assertEquals("row_A", passed.getAttribute("agentadmit.auditRowId"));
+            passed.setAttribute("agentadmit.consent", java.util.Map.of("granted", true));
+
+            MockFilterChain refused = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter(entry.getValue(), null, CallerConsentFilter.Options.defaults()).doFilter(passed, resp, refused);
+            assertNull(refused.getRequest(), entry.getKey() + ": the chain does not continue");
+            assertTrue(resp.getStatus() >= 400, entry.getKey());
+            for (String name : java.util.List.of("agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
+                    "agentadmit.actionConfirmation", "agentadmit.auditRowId", "agentadmit.consent",
+                    AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE, AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE,
+                    AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE,
+                    AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE)) {
+                assertNull(passed.getAttribute(name), entry.getKey() + ": " + name + " of the first pass is gone");
+            }
+        }
+    }
 }

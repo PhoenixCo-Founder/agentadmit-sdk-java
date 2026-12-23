@@ -3,7 +3,6 @@ package com.agentadmit;
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletRequestWrapper;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -22,7 +21,7 @@ import java.nio.charset.StandardCharsets;
  * A servlet body is a one-shot stream, so the filter wraps the request in this
  * before touching it and passes the wrapper down the chain.
  */
-class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
+class CachedBodyHttpServletRequest extends AsyncTrackingHttpServletRequest {
 
     private final byte[] body;
 

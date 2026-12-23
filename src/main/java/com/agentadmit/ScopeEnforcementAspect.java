@@ -17,10 +17,21 @@ import java.util.List;
  * scopes granted in the validated AgentAdmit token. Also intercepts
  * {@link RequirePresence} and enforces human-presence verification on the
  * validated connection.
+ *
+ * <p>A refusal is written and committed (2.1.0), so the status and body the
+ * caller reads are the refusal's own even when the handler method carries
+ * {@code @ResponseStatus}, which Spring MVC applies after the method
+ * returns. One case is left: a {@code @ResponseStatus} with a
+ * {@code reason} makes Spring call {@code sendError} on the committed
+ * response, which throws {@code IllegalStateException}; the caller still
+ * receives the refusal and the handler does not run.
  */
 @Aspect
 @Component
 public class ScopeEnforcementAspect {
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON =
+        new com.fasterxml.jackson.databind.ObjectMapper();
 
     /** Create a new scope enforcement aspect. */
     public ScopeEnforcementAspect() {}
@@ -41,11 +52,7 @@ public class ScopeEnforcementAspect {
 
         if (!"agent".equals(authType)) {
             // No agent token — return 401
-            HttpServletResponse response = getCurrentResponse();
-            response.setStatus(401);
-            response.setContentType("application/json");
-            response.getWriter().write("{\"error\":\"invalid_token\",\"error_description\":\"AgentAdmit token required\"}");
-            return null;
+            return refuse(401, "application/json", "{\"error\":\"invalid_token\",\"error_description\":\"AgentAdmit token required\"}");
         }
 
         return checkScopeAndProceed(joinPoint, requireScope.value(), request);
@@ -94,23 +101,14 @@ public class ScopeEnforcementAspect {
 
         if (!"agent".equals(authType)) {
             // No agent token: return 401, same posture as RequireScope
-            HttpServletResponse response = getCurrentResponse();
-            response.setStatus(401);
-            response.setContentType("application/json");
-            response.getWriter().write("{\"error\":\"invalid_token\",\"error_description\":\"AgentAdmit token required\"}");
-            return null;
+            return refuse(401, "application/json", "{\"error\":\"invalid_token\",\"error_description\":\"AgentAdmit token required\"}");
         }
 
         Object presence = request.getAttribute("agentadmit.presence");
         if (!(presence instanceof Presence p) || !p.isVerified()) {
-            HttpServletResponse response = getCurrentResponse();
-            response.setStatus(403);
-            response.setContentType("application/json");
-            response.getWriter().write(
+            return refuse(403, "application/json",
                 "{\"error\":\"presence_required\"," +
-                "\"error_description\":\"This action requires a connection authorized with human presence verification.\"}"
-            );
-            return null;
+                "\"error_description\":\"This action requires a connection authorized with human presence verification.\"}");
         }
 
         return joinPoint.proceed();
@@ -121,16 +119,15 @@ public class ScopeEnforcementAspect {
         List<String> scopes = (List<String>) request.getAttribute("agentadmit.scopes");
 
         if (scopes == null || !scopes.contains(requiredScope)) {
-            HttpServletResponse response = getCurrentResponse();
-            response.setStatus(403);
-            response.setContentType("application/json");
-            response.getWriter().write(
-                "{\"error\":\"insufficient_scope\"," +
-                "\"required_scope\":\"" + requiredScope + "\"," +
-                "\"granted_scopes\":" + (scopes != null ? scopes.toString() : "[]") + "," +
-                "\"message\":\"This action requires '" + requiredScope + "' scope.\"}"
-            );
-            return null;
+            // Built as JSON: scope names are the app's and the token's own
+            // strings (before 2.1.0 the granted list was written unquoted,
+            // which no JSON parser reads once it holds a scope).
+            java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+            out.put("error", "insufficient_scope");
+            out.put("required_scope", requiredScope);
+            out.put("granted_scopes", scopes != null ? scopes : List.of());
+            out.put("message", "This action requires '" + requiredScope + "' scope.");
+            return refuse(403, "application/json;charset=UTF-8", JSON.writeValueAsString(out));
         }
 
         // 2.1.0: on a forScopes filter, a handler whose scope is in the set
@@ -146,17 +143,28 @@ public class ScopeEnforcementAspect {
             || Boolean.TRUE.equals(request.getAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE));
         if (scopeMustMatch
                 && !requiredScope.equals(request.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE))) {
-            HttpServletResponse response = getCurrentResponse();
-            response.setStatus(500);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write(
+            return refuse(500, "application/json;charset=UTF-8",
                 "{\"error\":\"server_error\"," +
-                "\"error_description\":\"The scope of this route was not determined before verification, so the call was refused.\"}"
-            );
-            return null;
+                "\"error_description\":\"The scope of this route was not determined before verification, so the call was refused.\"}");
         }
 
         return joinPoint.proceed();
+    }
+
+    /**
+     * Write a refusal and COMMIT it. Spring MVC applies a handler method's
+     * own {@code @ResponseStatus} after the method returns, and this advice
+     * returns in the handler's place: uncommitted, a refusal on a handler
+     * annotated {@code @ResponseStatus(CREATED)} left as 201. A committed
+     * response keeps the status and body written here.
+     */
+    private Object refuse(int status, String contentType, String body) throws java.io.IOException {
+        HttpServletResponse response = getCurrentResponse();
+        response.setStatus(status);
+        response.setContentType(contentType);
+        response.getWriter().write(body);
+        response.flushBuffer();
+        return null;
     }
 
     private HttpServletRequest getCurrentRequest() {

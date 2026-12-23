@@ -372,6 +372,30 @@ public class AgentAdmitFilter implements Filter {
      */
     static final String VERIFIED_CALL_ATTRIBUTE = "agentadmit.verifiedCall";
 
+    /**
+     * 2.1.0: every request attribute a verification writes. A verifying pass
+     * of this filter or of {@link CallerConsentFilter} removes them all
+     * BEFORE its resolver, its callbacks and its verify call run, so neither
+     * those nor code that runs after a refused pass (a forward that came
+     * back refused) reads the confirmation, audit row, agent or scope of an
+     * earlier verification of the same request as this one's.
+     */
+    private static final String[] VERIFICATION_ATTRIBUTES = {
+        VERIFIED_CALL_ATTRIBUTE,
+        "agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
+        "agentadmit.connectionId", "agentadmit.agentLabel", "agentadmit.presence",
+        "agentadmit.actionConfirmation", "agentadmit.auditRowId",
+        "agentadmit.designatedAgent", "agentadmit.agentReported",
+        DECLARED_SCOPE_ATTRIBUTE, ACTION_BODY_SCOPES_ATTRIBUTE, ACTION_MONEY_SENT_ATTRIBUTE,
+        ROUTE_SCOPE_ATTRIBUTE, ACTION_MONEY_ERROR_ATTRIBUTE,
+    };
+
+    static void clearVerificationAttributes(HttpServletRequest request) {
+        for (String name : VERIFICATION_ATTRIBUTES) {
+            request.removeAttribute(name);
+        }
+    }
+
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
     static final String MONEY_WITHOUT_SCOPE_MESSAGE =
         "This route reports an amount, but the scope it enforces could not be determined.";
@@ -476,6 +500,18 @@ public class AgentAdmitFilter implements Filter {
      * a summary or money option and no scope set, the body is cached first
      * and the resolver gets the replayable request, as before 2.1.0.
      *
+     * <p><b>Request attributes (2.1.0).</b> A pass that verifies first
+     * removes every {@code agentadmit.*} attribute an earlier verification
+     * of the same request wrote, so its resolver and callbacks read none of
+     * them and a refused pass leaves none behind. The result dispatch
+     * described above verifies nothing and keeps them.
+     *
+     * <p><b>Outcome reporting and async (2.1.0).</b> With outcome reporting
+     * on, a call that will be reported goes down the chain in a request
+     * wrapper that remembers a {@code startAsync}; nothing is reported for a
+     * pass in which one was made, whatever {@code isAsyncStarted()} answers
+     * when the chain returns.
+     *
      * {@inheritDoc}
      */
     @Override
@@ -487,6 +523,9 @@ public class AgentAdmitFilter implements Filter {
         // 2.1.0: this invocation's own audit row, kept locally so a forward
         // through the filter again never reports against another pass's row.
         String ownAuditRowId = null;
+        // 2.1.0: the wrapper THIS pass sends down the chain; it remembers a
+        // startAsync made during the pass.
+        AsyncTrackingHttpServletRequest tracking = null;
 
         // RFC 7235: auth-scheme is case-insensitive, so match "bearer" in any
         // casing. The ag_at_ token prefix that follows remains case-sensitive.
@@ -527,9 +566,12 @@ public class AgentAdmitFilter implements Filter {
                 chain.doFilter(request, response);
                 return;
             }
-            // Every other pass verifies, and the request holds no earlier
-            // acceptance until this verify is accepted.
-            httpReq.removeAttribute(VERIFIED_CALL_ATTRIBUTE);
+            // Every other pass verifies, and the request holds nothing of an
+            // earlier verification from here on: no acceptance, and no
+            // confirmation, audit row, agent or scope attribute for this
+            // pass's resolver and callbacks to read, or to survive a refusal
+            // of this pass.
+            clearVerificationAttributes(httpReq);
             // The call as the container handed it over (the wrapper below
             // changes none of these values).
             final HttpServletRequest original = httpReq;
@@ -545,6 +587,7 @@ public class AgentAdmitFilter implements Filter {
                 CachedBodyHttpServletRequest cached = cacheBody(httpReq, (HttpServletResponse) response);
                 if (cached == null) return;
                 httpReq = cached;
+                tracking = cached;
                 request = cached;
                 body = cached.cachedBody();
                 scopeUsed = resolveScopeUsed(httpReq);
@@ -574,6 +617,7 @@ public class AgentAdmitFilter implements Filter {
                     CachedBodyHttpServletRequest cached = cacheBody(httpReq, (HttpServletResponse) response);
                     if (cached == null) return;
                     httpReq = cached;
+                    tracking = cached;
                     request = cached;
                     body = cached.cachedBody();
                 }
@@ -654,6 +698,14 @@ public class AgentAdmitFilter implements Filter {
                 // Accepted: Spring MVC's result dispatch of this same call
                 // is not verified again (see the dispatcher-types note above).
                 httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCall(original, token));
+                // A call this pass will report: what goes down the chain
+                // remembers a startAsync (the body wrapper already does).
+                if (tracking == null && options.reportOutcomeAfterResponse()
+                        && ownAuditRowId != null && !ownAuditRowId.isBlank()) {
+                    tracking = new AsyncTrackingHttpServletRequest(httpReq);
+                    httpReq = tracking;
+                    request = tracking;
+                }
 
                 logger.debug("AgentAdmit: validated agent token for user={} scopes={}", 
                     result.userId(), result.scopes());
@@ -699,8 +751,11 @@ public class AgentAdmitFilter implements Filter {
             // status unchanged). Nothing is reported; the app reports it.
             // A Spring MVC result that is already waiting for its dispatch
             // counts too: some containers stop reporting isAsyncStarted()
-            // once the dispatch has been requested.
-            if (!postReq.isAsyncStarted() && !rendersConcurrentResult(postReq)) {
+            // once the dispatch has been requested. So does any startAsync
+            // made through this pass's request, whatever the request says
+            // now (a servlet that started async and dispatched at once).
+            if ((tracking == null || !tracking.asyncStartedDuringPass())
+                    && !postReq.isAsyncStarted() && !rendersConcurrentResult(postReq)) {
                 reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
             }
         }

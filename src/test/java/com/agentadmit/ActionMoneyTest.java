@@ -1191,13 +1191,14 @@ class ActionMoneyTest {
     @Test
     void aResultAlreadyWaitingForItsDispatchIsNotReported() throws Exception {
         Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+        MockHttpServletRequest req = post("{}");
         jakarta.servlet.FilterChain fastResult = (rq, rs) -> {
-            MockHttpServletRequest mock = (MockHttpServletRequest) rq;
+            // The mock itself: what the filter passes on wraps it.
+            MockHttpServletRequest mock = req;
             resultDispatch(mock);
             mock.setDispatcherType(jakarta.servlet.DispatcherType.REQUEST);
             mock.setAsyncStarted(false);
         };
-        MockHttpServletRequest req = post("{}");
         new AgentAdmitFilter(config(), client, r -> "write:payments", AgentAdmitFilter.Options.withOutcomeReporting())
             .doFilter(req, new MockHttpServletResponse(), fastResult);
         assertFalse(req.isAsyncStarted());
@@ -1290,5 +1291,296 @@ class ActionMoneyTest {
             .doFilter((jakarta.servlet.http.HttpServletRequest) chain.getRequest(),
                 new MockHttpServletResponse(), new MockFilterChain());
         assertNull(req.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE));
+    }
+
+    // ---- Second read 11 ----
+
+    private static final java.util.concurrent.atomic.AtomicInteger CREATED_INVOKED =
+        new java.util.concurrent.atomic.AtomicInteger();
+
+    @org.springframework.web.bind.annotation.RestController
+    static class CreatedController {
+        @org.springframework.web.bind.annotation.PostMapping("/api/payments")
+        @RequireScope("write:payments")
+        @org.springframework.web.bind.annotation.ResponseStatus(org.springframework.http.HttpStatus.CREATED)
+        public String pay() { CREATED_INVOKED.incrementAndGet(); return "paid"; }
+
+        @org.springframework.web.bind.annotation.PostMapping("/api/payments/quiet")
+        @RequireScope("write:payments")
+        @org.springframework.web.bind.annotation.ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+        public void payQuietly() { CREATED_INVOKED.incrementAndGet(); }
+
+        @org.springframework.web.bind.annotation.PostMapping("/api/payments/reason")
+        @RequireScope("write:payments")
+        @org.springframework.web.bind.annotation.ResponseStatus(
+            code = org.springframework.http.HttpStatus.CREATED, reason = "made")
+        public void payWithReason() { CREATED_INVOKED.incrementAndGet(); }
+
+        @org.springframework.web.bind.annotation.PostMapping("/api/payments/present")
+        @RequirePresence
+        @org.springframework.web.bind.annotation.ResponseStatus(org.springframework.http.HttpStatus.CREATED)
+        public String payPresent() { CREATED_INVOKED.incrementAndGet(); return "paid"; }
+    }
+
+    /** The controller behind the real scope aspect, as Spring AOP proxies it in an app. */
+    private static Object behindTheAspect(Object controller) {
+        org.springframework.aop.aspectj.annotation.AspectJProxyFactory factory =
+            new org.springframework.aop.aspectj.annotation.AspectJProxyFactory(controller);
+        factory.setProxyTargetClass(true);
+        factory.addAspect(new ScopeEnforcementAspect());
+        return factory.getProxy();
+    }
+
+    private static org.springframework.mock.web.MockHttpServletResponse performThroughMvc(
+            AgentAdmitFilter filter, String path, boolean withToken) throws Exception {
+        org.springframework.test.web.servlet.MockMvc mvc =
+            org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(behindTheAspect(new CreatedController())).addFilters(filter).build();
+        org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder call =
+            org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .contentType("application/json").content("{}");
+        if (withToken) call = call.header("Authorization", "Bearer ag_at_dummy_token");
+        return mvc.perform(call).andReturn().getResponse();
+    }
+
+    /**
+     * Through Spring MVC's own dispatch: a refusal by the scope aspect on a
+     * handler that carries @ResponseStatus keeps its status (MVC applies the
+     * handler's success status after the method returns), the handler does
+     * not run, and the outcome is reported as failed.
+     */
+    @Test
+    void aRefusalByTheAspectKeepsItsStatusOnAHandlerWithAResponseStatus() throws Exception {
+        AgentAdmitFilter.Options scoped = AgentAdmitFilter.Options.withOutcomeReporting()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        String failed = "row_A:" + IntrospectionClient.Outcome.FAILED.name();
+
+        // 2.1.0's own refusal: the lookup before dispatch found nothing.
+        for (String path : List.of("/api/payments", "/api/payments/quiet")) {
+            CREATED_INVOKED.set(0);
+            Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+            MockHttpServletResponse resp = performThroughMvc(
+                new AgentAdmitFilter(config(), client, r -> null, scoped), path, true);
+            assertEquals(500, resp.getStatus(), path);
+            assertTrue(resp.isCommitted(), path);
+            assertEquals("server_error", json(resp).get("error"), path);
+            assertEquals(0, CREATED_INVOKED.get(), path + ": the handler does not run");
+            assertEquals(List.of(failed), client.reported, path);
+        }
+
+        // The older refusals end the same way. A token without the scope: 403.
+        CREATED_INVOKED.set(0);
+        String otherScope = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"read:things\"],\"audit_row_id\":\"row_A\"}";
+        Reporting client = new Reporting(stub(200, otherScope));
+        MockHttpServletResponse resp = performThroughMvc(
+            new AgentAdmitFilter(config(), client, r -> "write:payments",
+                AgentAdmitFilter.Options.withOutcomeReporting()), "/api/payments", true);
+        assertEquals(403, resp.getStatus());
+        assertEquals("insufficient_scope", json(resp).get("error"));
+        assertEquals("write:payments", json(resp).get("required_scope"));
+        assertEquals(List.of("read:things"), json(resp).get("granted_scopes"), "the body is JSON an agent can parse");
+        assertEquals(List.of(failed), client.reported);
+
+        // No presence on the connection: 403.
+        client = new Reporting(stub(200, activeWithRow("row_A")));
+        resp = performThroughMvc(
+            new AgentAdmitFilter(config(), client, r -> "write:payments",
+                AgentAdmitFilter.Options.withOutcomeReporting()), "/api/payments/present", true);
+        assertEquals(403, resp.getStatus());
+        assertEquals("presence_required", json(resp).get("error"));
+        assertEquals(List.of(failed), client.reported);
+
+        // No agent token at all: 401.
+        resp = performThroughMvc(
+            new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_A"))),
+                r -> "write:payments", AgentAdmitFilter.Options.withOutcomeReporting()), "/api/payments", false);
+        assertEquals(401, resp.getStatus());
+        assertEquals("invalid_token", json(resp).get("error"));
+        assertEquals(0, CREATED_INVOKED.get(), "no refused call ran the handler");
+
+        // An accepted call runs the handler and keeps the handler's own status.
+        client = new Reporting(stub(200, activeWithRow("row_A")));
+        resp = performThroughMvc(
+            new AgentAdmitFilter(config(), client, r -> "write:payments", scoped), "/api/payments", true);
+        assertEquals(201, resp.getStatus());
+        assertEquals("paid", resp.getContentAsString());
+        assertEquals(1, CREATED_INVOKED.get());
+        assertEquals(List.of("row_A:" + IntrospectionClient.Outcome.EXECUTED.name()), client.reported);
+    }
+
+    /**
+     * A plain servlet that starts async and requests its own dispatch before
+     * the chain returns, on a container that from then on reports
+     * isAsyncStarted() false and with no Spring MVC result pending: the
+     * provisional 200 is not reported as executed.
+     */
+    @Test
+    void aServletThatStartsAsyncAndDispatchesAtOnceIsNotReported() throws Exception {
+        for (boolean withArguments : List.of(false, true)) {
+            for (AgentAdmitFilter.Options options : List.of(
+                    AgentAdmitFilter.Options.withOutcomeReporting(),
+                    AgentAdmitFilter.Options.withActionSummaryAndOutcomeReporting((r, b) -> "Pay"))) {
+                Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+                MockHttpServletRequest req = post("{}");
+                req.setAsyncSupported(true);
+                MockHttpServletResponse resp = new MockHttpServletResponse();
+                jakarta.servlet.FilterChain dispatchesAtOnce = (rq, rs) -> {
+                    jakarta.servlet.AsyncContext context = withArguments ? rq.startAsync(rq, rs) : rq.startAsync();
+                    context.dispatch();
+                    // The container took the dispatch: the request no longer reads as async-started.
+                    req.setAsyncStarted(false);
+                };
+                new AgentAdmitFilter(config(), client, r -> "write:payments", options)
+                    .doFilter(req, resp, dispatchesAtOnce);
+                assertFalse(req.isAsyncStarted());
+                assertEquals(200, resp.getStatus());
+                assertEquals(List.of(), client.reported,
+                    "started async during the pass: no final status, nothing reported (two arguments: " + withArguments + ")");
+                assertEquals("row_A", req.getAttribute("agentadmit.auditRowId"), "the row is there for the app's own report");
+            }
+        }
+
+        // A startAsync that fails started nothing: reported as before.
+        Reporting refusedStart = new Reporting(stub(200, activeWithRow("row_A")));
+        jakarta.servlet.FilterChain cannotStart = (rq, rs) ->
+            assertThrows(IllegalStateException.class, rq::startAsync);
+        new AgentAdmitFilter(config(), refusedStart, r -> "write:payments",
+            AgentAdmitFilter.Options.withOutcomeReporting())
+            .doFilter(post("{}"), new MockHttpServletResponse(), cannotStart);
+        assertEquals(List.of("row_A:" + IntrospectionClient.Outcome.EXECUTED.name()), refusedStart.reported);
+
+        // Without outcome reporting or a body option the request is passed on as it came.
+        MockHttpServletRequest plain = post("{}");
+        MockFilterChain plainChain = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_A"))), r -> "write:payments",
+            AgentAdmitFilter.Options.defaults()).doFilter(plain, new MockHttpServletResponse(), plainChain);
+        assertSame(plain, plainChain.getRequest());
+    }
+
+    private static final List<String> VERIFICATION_NAMES = List.of(
+        "agentadmit.authType", "agentadmit.userId", "agentadmit.scopes", "agentadmit.connectionId",
+        "agentadmit.actionConfirmation", "agentadmit.auditRowId",
+        AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE, AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE,
+        AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
+
+    private static final String CONSUMED_WITH_ROW =
+        "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true}}";
+
+    /** A first, accepted pass with money, a confirmation and an audit row; returns what it passed on. */
+    private static jakarta.servlet.http.HttpServletRequest acceptedFirstPass() throws Exception {
+        AgentAdmitFilter.Options first = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Capturing(stub(200, CONSUMED_WITH_ROW)), r -> "write:payments", first)
+            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        jakarta.servlet.http.HttpServletRequest passed = (jakarta.servlet.http.HttpServletRequest) chain.getRequest();
+        for (String name : VERIFICATION_NAMES) {
+            assertNotNull(passed.getAttribute(name), name + " is set by the first pass");
+        }
+        return passed;
+    }
+
+    /**
+     * A second verifying pass over the same request (a forward) starts with
+     * nothing of the first: its resolver and callbacks read no earlier
+     * confirmation, audit row, agent or scope, and a pass that is refused
+     * early leaves none of them behind.
+     */
+    @Test
+    void aVerifyingPassStartsWithNothingOfAnEarlierOne() throws Exception {
+        // What the second pass's own resolver and callbacks can read.
+        List<String> seen = new ArrayList<>();
+        java.util.function.BiConsumer<String, jakarta.servlet.http.HttpServletRequest> look = (who, r) -> {
+            for (String name : VERIFICATION_NAMES) {
+                if (r.getAttribute(name) != null) seen.add(who + ":" + name);
+            }
+            if (r.getAttribute(AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE) != null) seen.add(who + ":moneyError");
+        };
+        List<String> ran = new ArrayList<>();
+        AgentAdmitFilter.Options second = AgentAdmitFilter.Options
+            .withActionSummary((r, b) -> { ran.add("summary"); look.accept("summary", r); return "Pay"; })
+            .withActionMoney((r, b) -> { ran.add("money"); look.accept("money", r); return null; });
+        RequiredScopeResolver looking = r -> { ran.add("resolver"); look.accept("resolver", r); return "write:payments"; };
+        MockFilterChain passedOn = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Capturing(stub(200, ACTIVE_BODY)), looking, second)
+            .doFilter(acceptedFirstPass(), new MockHttpServletResponse(), passedOn);
+        assertNotNull(passedOn.getRequest());
+        assertEquals(java.util.Set.of("resolver", "summary", "money"), new java.util.HashSet<>(ran));
+        assertEquals(List.of(), seen, "the second pass reads nothing of the first");
+
+        // Refused passes: by the hosted service (an unknown token, a staged
+        // confirmation), by the money provider, by an unreadable body.
+        String staged = "{\"active\":true,\"error\":\"confirmation_required\",\"confirmation\":{"
+            + CONFIRMATION_BASE + "}}";
+        AgentAdmitFilter.Options money = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"));
+        AgentAdmitFilter.Options throwing = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> { throw new IllegalStateException("boom"); });
+        Map<String, AgentAdmitFilter> refusing = new java.util.LinkedHashMap<>();
+        refusing.put("unknown token", new AgentAdmitFilter(config(),
+            new Capturing(stub(401, "{\"active\":false,\"error\":\"invalid_token\"}")), r -> "write:payments", money));
+        refusing.put("staged confirmation", new AgentAdmitFilter(config(),
+            new Capturing(stub(200, staged)), r -> "write:payments", money));
+        refusing.put("money provider", new AgentAdmitFilter(config(),
+            new Capturing(stub(200, ACTIVE_BODY)), r -> "write:payments", throwing));
+        for (Map.Entry<String, AgentAdmitFilter> entry : refusing.entrySet()) {
+            jakarta.servlet.http.HttpServletRequest forwarded = acceptedFirstPass();
+            MockFilterChain refused = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            entry.getValue().doFilter(forwarded, resp, refused);
+            assertNull(refused.getRequest(), entry.getKey() + ": the chain does not continue");
+            assertTrue(resp.getStatus() >= 400, entry.getKey());
+            for (String name : VERIFICATION_NAMES) {
+                assertNull(forwarded.getAttribute(name), entry.getKey() + ": " + name + " of the first pass is gone");
+            }
+        }
+
+        // The result dispatch Spring MVC makes of an accepted call keeps them:
+        // that pass verifies nothing, and the handler's result still belongs
+        // to the verification the attributes describe.
+        Reporting client = new Reporting(stub(200, CONSUMED_WITH_ROW));
+        AgentAdmitFilter same = new AgentAdmitFilter(config(), client, r -> "write:payments", money);
+        MockHttpServletRequest req = post("{}");
+        same.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+        same.doFilter(resultDispatch(req), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(1, client.bodies.size());
+        assertEquals("row_A", req.getAttribute("agentadmit.auditRowId"));
+        assertNotNull(req.getAttribute("agentadmit.actionConfirmation"));
+    }
+
+    /**
+     * A handler whose @ResponseStatus carries a reason: Spring calls
+     * sendError on the committed refusal, which throws. The caller still has
+     * the refusal, the handler did not run, nothing is reported as executed.
+     */
+    @Test
+    void aRefusalOnAHandlerWhoseResponseStatusHasAReasonStillReachesTheCaller() throws Exception {
+        CREATED_INVOKED.set(0);
+        String otherScope = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"read:things\"],\"audit_row_id\":\"row_A\"}";
+        Reporting client = new Reporting(stub(200, otherScope));
+        MockHttpServletResponse[] seen = new MockHttpServletResponse[1];
+        jakarta.servlet.Filter capture = (rq, rs, chain) -> {
+            seen[0] = (MockHttpServletResponse) rs;
+            chain.doFilter(rq, rs);
+        };
+        org.springframework.test.web.servlet.MockMvc mvc =
+            org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(behindTheAspect(new CreatedController()))
+                .addFilters(capture, new AgentAdmitFilter(config(), client, r -> "write:payments",
+                    AgentAdmitFilter.Options.withOutcomeReporting())).build();
+        jakarta.servlet.ServletException thrown = assertThrows(jakarta.servlet.ServletException.class, () ->
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/payments/reason")
+                .header("Authorization", "Bearer ag_at_dummy_token").contentType("application/json").content("{}")));
+        assertInstanceOf(IllegalStateException.class, thrown.getCause());
+        assertEquals(403, seen[0].getStatus());
+        assertEquals("insufficient_scope", json(seen[0]).get("error"));
+        assertEquals(0, CREATED_INVOKED.get());
+        assertEquals(List.of(), client.reported, "never reported as executed");
     }
 }

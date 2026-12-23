@@ -173,9 +173,12 @@ public class CallerConsentFilter implements Filter {
                 // Declare the exact exercised scope in the same hosted round
                 // trip. consent_first guarantees a denied caller class cannot
                 // learn scope state before this filter returns its consent 403.
-                // 2.1.0: a new verification starts here; the request holds no
-                // earlier AgentAdmitFilter acceptance from this point on.
-                httpReq.removeAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
+                // 2.1.0: a new verification starts here; the request holds
+                // nothing of an earlier one from this point on (no
+                // acceptance, confirmation, audit row, agent, scope or
+                // consent attribute), also when this one is refused.
+                AgentAdmitFilter.clearVerificationAttributes(httpReq);
+                httpReq.removeAttribute("agentadmit.consent");
                 result = introspectionClient.verify(
                     token,
                     VerifyTelemetry.forConsentFirstRequest(httpReq, options.requiredScope())

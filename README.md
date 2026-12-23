@@ -340,9 +340,10 @@ classes below 400 to `executed` and 400 or above to `failed`, then reports the
 observed class. It never reports `unknown` automatically, never reports when
 the handler aborts or no status class is observable, and outcome-reporting
 errors are logged without replacing your app's response. When the handler
-started asynchronous processing (the request reports `isAsyncStarted()` when
-the chain returns, or a Spring MVC result is waiting for its dispatch, as
-with a `DeferredResult` or a `Callable`), the status is
+started asynchronous processing (it called `startAsync` during this pass, the
+request reports `isAsyncStarted()` when the chain returns, or a Spring MVC
+result is waiting for its dispatch, as with a `DeferredResult` or a
+`Callable`), the status is
 not final yet, and since 2.1.0 the filter reports nothing for that call:
 report it yourself with `reportOutcome` and the `agentadmit.auditRowId`
 request attribute once your result is known. For confirm-each-time routes,
