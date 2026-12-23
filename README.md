@@ -339,8 +339,28 @@ After `chain.doFilter` returns normally, the filter maps response status
 classes below 400 to `executed` and 400 or above to `failed`, then reports the
 observed class. It never reports `unknown` automatically, never reports when
 the handler aborts or no status class is observable, and outcome-reporting
-errors are logged without replacing your app's response. For confirm-each-time
-routes, use `Options.withActionSummaryAndOutcomeReporting(...)`.
+errors are logged without replacing your app's response. When the handler
+started asynchronous processing (it called `startAsync` during this pass, the
+request reports `isAsyncStarted()` when the chain returns, or a Spring MVC
+result is waiting for its dispatch, as with a `DeferredResult` or a
+`Callable`), the status is
+not final yet, and since 2.1.0 the filter reports nothing for that call:
+report it yourself with `reportOutcome` and the `agentadmit.auditRowId`
+request attribute once your result is known. For confirm-each-time routes,
+use `Options.withActionSummaryAndOutcomeReporting(...)`.
+
+Dispatcher types: Spring Boot registers a filter bean for `REQUEST`
+dispatches only, so the filter runs once per request. If you register it for
+`ASYNC` dispatches too, one kind of `ASYNC` pass is not verified a second
+time: the dispatch in which Spring MVC renders the result of an asynchronous
+handler (a `Callable` or a `DeferredResult`), when it has the same token,
+method, path and query string as the call this filter was the last to
+accept on the request. A second verify would find a confirm-each-time
+confirmation already used. Nothing is reported for that pass. Every other
+`ASYNC` dispatch, including one your own code makes with
+`AsyncContext.dispatch`, is verified like a new call. `CallerConsentFilter`
+treats the result dispatch of an external agent's call it accepted the same
+way.
 
 ## Confirm Each Time (Exercise-Time Human Confirmation)
 
@@ -455,6 +475,234 @@ Notes:
   the auto-configured `RequiredScopeResolver` does for `@RequireScope` routes.
 - Pointing `agentadmit.api-url` at a staging service or local rig now derives
   the verify URL too, unless you set `agentadmit.verify-url` explicitly.
+
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the filter the amount, its
+currency and the payee with `withActionMoney`, next to the action summary. The
+SDK sends them as `action_amount`, `action_currency` and `action_payee` on the
+verify call. The hosted page shows them in a block of their own above your
+summary, under the caption "Amount and payee as reported by {your app}.", and
+the amount, currency and payee the person approved are part of what their
+passkey signs. Name the scopes of the routes that move money with
+`forScopes`: the filter reads the route's scope from the Spring MVC handler
+mapping before it touches the body, and on every other route it leaves the
+body, the form parameters and the callbacks alone. The body limit and read
+checks below are new in 2.1.0 on every filter with an action summary or an
+action money option.
+
+This bean replaces the summary-only filter above: register one verifying
+filter per route, or both filters verify the same call and the first can use
+up the confirmation before the second sees it. Because it replaces that
+filter, it has to keep doing that filter's work for your other
+confirm-each-time routes. Put every scope whose route needs a summary and a
+digest into `forScopes`, not only the scopes that move money: a route whose
+scope is not in the set is verified without a digest and without a summary.
+The example covers two routes, one that pays an invoice and one that deletes
+records; only the first moves money.
+
+The filter resolves the route's scope before your callbacks run, and
+sets it on the request as `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE`, so a
+callback tells the routes apart by scope, without comparing paths.
+
+The example reads the body with Jackson 2 (`com.fasterxml.jackson.databind`,
+the mapper of a Spring Boot 3.5 app). The Jackson 3 form for a Spring Boot 4
+app follows it.
+
+```java
+@Bean
+AgentAdmitFilter confirmEachTimeFilter(AgentAdmitConfig config,
+                                       IntrospectionClient introspectionClient,
+                                       RequiredScopeResolver scopeResolver,
+                                       ObjectMapper mapper) {
+    return new AgentAdmitFilter(config, introspectionClient, scopeResolver,
+        AgentAdmitFilter.Options.withActionSummary((request, body) -> {
+                // One summary per protected route, chosen by the route's scope.
+                if ("delete:records".equals(
+                        request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+                    return "Delete the selected records";
+                }
+                try {
+                    // The label names the invoice this request pays.
+                    return "Pay invoice " + mapper.readTree(body).path("invoice_number").asText();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            })
+            .withActionMoney((request, body) -> {
+                // Deleting records moves no money: null sends none.
+                if (!"write:payments".equals(
+                        request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+                    return null;
+                }
+                try {
+                    JsonNode p = mapper.readTree(body);
+                    // "50.00", "USD", and an optional "Alex Rivera". textValue()
+                    // is null for a number, so a JSON number fails the call
+                    // instead of being rounded into a string.
+                    JsonNode payee = p.path("payee_name");
+                    if (!payee.isMissingNode() && !payee.isNull() && !payee.isTextual()) {
+                        // A payee given in another type fails the call
+                        // instead of vanishing from the confirmation.
+                        throw new IllegalArgumentException("payee_name must be a string");
+                    }
+                    return ActionMoney.of(p.path("amount_text").textValue(),
+                        p.path("currency").textValue(), payee.textValue());
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            })
+            // Only routes whose @RequireScope is one of these are read.
+            .forScopes(Set.of("write:payments", "delete:records")));
+}
+
+@PostMapping("/api/payments")
+@RequireScope("write:payments")
+public Payment pay(@RequestBody PaymentRequest request) { ... }
+
+@PostMapping("/api/records/delete")
+@RequireScope("delete:records")
+public void deleteRecords(@RequestBody DeleteRequest request) { ... }
+```
+
+With Jackson 3 (`tools.jackson.databind`, the default mapper of a Spring Boot
+4 app), `readTree` throws the unchecked `JacksonException`, so the two
+`try`/`catch (IOException)` blocks above do not compile there: leave them
+out. `textValue()` is deprecated in Jackson 3 and throws for a missing field,
+so read the values with `stringValue()` and test the optional payee first.
+The two callbacks become:
+
+```java
+// Jackson 3: tools.jackson.databind.JsonNode and ObjectMapper.
+AgentAdmitFilter.Options.withActionSummary((request, body) -> {
+        if ("delete:records".equals(
+                request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+            return "Delete the selected records";
+        }
+        return "Pay invoice " + mapper.readTree(body).path("invoice_number").asString();
+    })
+    .withActionMoney((request, body) -> {
+        if (!"write:payments".equals(
+                request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+            return null;
+        }
+        JsonNode p = mapper.readTree(body);
+        JsonNode payee = p.path("payee_name");
+        // stringValue() throws for a number and for a missing field, which
+        // fails the call; a missing or null payee sends none.
+        return ActionMoney.of(p.path("amount_text").stringValue(),
+            p.path("currency").stringValue(),
+            payee.isMissingNode() || payee.isNull() ? null : payee.stringValue());
+    })
+    .forScopes(Set.of("write:payments", "delete:records"));
+```
+
+- `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE` holds the scope the
+  `RequiredScopeResolver` returned for the route, exactly as returned, and it
+  is the value `forScopes` was decided on. The filter sets or removes it on
+  every pass over a request with an AgentAdmit token. It says which route
+  this is, not that the call was verified. A summary callback that throws is
+  left out of the verify call and the call goes on; a money callback that
+  throws fails the call (below).
+
+- `forScopes` decides by the scope of the handler the request dispatches to,
+  so every spelling of a path that reaches the same handler (a matrix
+  parameter such as `/api/payments;v=1`, an encoded character) is read the
+  same way. A route whose scope cannot be resolved is outside the set and is
+  verified without a digest, summary or money. `forScopes` needs a
+  `RequiredScopeResolver` (Spring Boot auto-configuration wires one); without
+  one the filter's constructor throws. An empty set is refused. If the lookup
+  before dispatch fails and the request still reaches a handler whose
+  `@RequireScope` is in the set, `@RequireScope` answers HTTP 500
+  `server_error` and the handler does not run. The same check runs, with or
+  without `forScopes`, on every call whose verify carried an amount: the
+  handler runs only when its `@RequireScope` is the scope that verify
+  declared. A scope the resolver returns that is longer than 120 characters
+  is cut to 120 for the verify call (a call that gives money on such a route
+  is refused before verify) and is not recorded as the declared scope, so a
+  handler that needs the match is refused. With `forScopes`, a call whose
+  resolved scope is longer than 120 characters and whose first 120 characters
+  are exactly a scope in the set is refused before verify (HTTP 500
+  `server_error`): cut to 120 it would be sent as that scope.
+- With `forScopes` the scope is resolved before the body is read, so a custom
+  `RequiredScopeResolver` must not read the request body there. On a filter
+  with a summary or money option and no `forScopes`, the resolver runs after
+  the body is cached, as in 2.0, and may read it.
+- Without `forScopes` the options apply on every request with an AgentAdmit
+  token, as in 2.0: your providers then return `null` for routes that are not
+  payments. The filter reads the raw body and replays it as a stream and a
+  reader only, so a form or multipart route under such a filter can lose its
+  `getParameter` and `getParts` values. Use `forScopes` when the filter sits
+  in front of form or multipart routes.
+- Each value is a string in one accepted form, and the SDK sends it exactly
+  as you give it: nothing is trimmed, re-cased, rounded or converted. The
+  currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
+  exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
+  `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
+  Pass `null` as the payee when there is none. The App Owner Guide ("Amount,
+  currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400
+  `invalid_fields`. `IntrospectionClient.verify` throws
+  `AgentAdmitException.ActionFieldsRejectedError` (`getInvalidFields()`,
+  `getDescription()`; it is an `AgentAdmitException`, so existing catch blocks
+  still catch it), and the filter answers the agent with HTTP 500
+  `server_error` naming the field: it is your app's value, not the agent's
+  token.
+- Return `null` for an action without money. An exception from your provider,
+  including the `IllegalArgumentException` that `ActionMoney` throws for a
+  `null` or empty amount or currency or a string holding a lone surrogate, or
+  a body the SDK could not read, fails the call: the filter answers HTTP 500
+  `server_error` with a fixed sentence, nothing is sent to verify and your
+  handler does not run. Unlike a summary, the money is not left out silently.
+  The log line names the exception class only, not its message; your
+  exception is on the request attribute
+  `AgentAdmitFilter.ACTION_MONEY_ERROR_ATTRIBUTE` (an
+  `ActionMoneyOptionError`, `getAppError()`) for your own error handling.
+- A route that gives money must declare the scope it enforces, which the
+  auto-configured `RequiredScopeResolver` does for `@RequireScope` routes. When
+  your money provider returns an amount and the scope cannot be resolved, the
+  filter answers HTTP 500 `server_error` and sends nothing, so the payment is
+  not verified without the scope that decides whether it needs a
+  confirmation. With `forScopes`, a route whose scope cannot be resolved is
+  outside the set: the provider is not asked, the call is verified without
+  the action fields, and `@RequireScope` refuses a handler whose scope is in
+  the set, as described above.
+- The filter reads the request body once (replayed for your controller) and
+  sends its `sha256:` digest, as the action summary does. Each callback gets
+  its own copy of the body bytes, so nothing a callback does to them changes
+  the digest or what your controller reads.
+- On a filter with an action summary or an action money option the SDK reads
+  the body before the agent's token is checked (its digest goes on the verify
+  call), so on a request that carries an AgentAdmit token it accepts a body of
+  at most `maxBodyBytes` (default `DEFAULT_MAX_ACTION_BODY_BYTES`, 10 MiB, the
+  same limit as the Go SDK; it reads one byte more to tell a longer body). A
+  request without an AgentAdmit token passes through unread and unlimited, as
+  before. A larger body, or a `Content-Length` that declares one, is refused
+  before it is buffered: the filter answers HTTP 413 `request_too_large`, no
+  callback is called and your controller does not run. This limit is new in
+  2.1.0 and applies to summary-only filters too; use
+  `.withMaxBodyBytes(bytes)` on a filter whose routes take larger bodies.
+- A body that cannot be read in full on such a filter (a dropped connection,
+  a body shorter than its `Content-Length`, or a stream a filter ahead of this
+  one already read) is not passed on as if it were whole: with only a summary
+  it is HTTP 400 `invalid_request`, with a money option it is the HTTP 500
+  above. Nothing is sent to verify and your controller does not run. Register
+  this filter ahead of anything that reads the body: a body read earlier and
+  of unknown length cannot be told from an empty one.
+- Direct callers pass the money on
+  `VerifyTelemetry.forRequest(request, scope, digest, summary, money)` or the
+  eight-argument `VerifyTelemetry` constructor. With money, the scope must be
+  given, non-blank and at most 120 characters, or the constructor throws
+  `IllegalArgumentException` before any request.
+- On the retry, give the same three values: a retry whose values differ is
+  refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks (`amount()`, `currency()`,
+  `payee()` on `ActionConfirmation` and `ActionDecline`) carry the three
+  members when the action has them, and are unchanged when it has none.
+- **The amount is the one you report.** AgentAdmit does not see the request
+  itself, and the fields decide nothing: whether a call needs a confirmation
+  is still the mark on the scope, and AgentAdmit sets no limit on the amount.
+  Build the values from the same payload you are about to charge.
 
 ### Confirm each time: when the user has no passkey yet
 
@@ -579,7 +827,7 @@ The AgentAdmit Java SDK runs server-side and does not interact with app stores o
 - Manages connection lifecycle (create, revoke) via the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers)  --  each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own  --  each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a filter has an action summary or an action money option) and the values your app chooses to give it: the action summary text (trimmed and cut to 200 characters) and the action money amount, currency and payee (sent unchanged), both of which can name a person
 - Does not perform passive background telemetry or analytics  --  network calls occur only during active token validation
 - Does not maintain its own persistent storage -- connection state and audit log are managed by the AgentAdmit hosted service
 

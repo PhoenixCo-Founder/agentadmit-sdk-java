@@ -338,4 +338,78 @@ public class AgentAdmitException extends RuntimeException {
          */
         public String getErrorCode() { return errorCode; }
     }
+
+    // -------------------------------------------------------------------------
+    // 2.1.0: amount, currency and payee on confirm-each-time
+    // -------------------------------------------------------------------------
+
+    /**
+     * 2.1.0: the hosted verify call refused the app's own amount, currency or
+     * payee ({@code 400 invalid_request} with an {@code invalid_fields} list
+     * naming only action fields). This is the app's bug, not the agent's
+     * token: {@link AgentAdmitFilter} answers it with HTTP 500
+     * {@code server_error}, never 401. Status code 500.
+     */
+    public static class ActionFieldsRejectedError extends AgentAdmitException {
+        private final java.util.List<String> invalidFields;
+        private final String description;
+
+        /**
+         * Create a new ActionFieldsRejectedError.
+         *
+         * @param invalidFields the hosted {@code invalid_fields} list
+         * @param description   the hosted {@code error_description}, or {@code null}
+         */
+        public ActionFieldsRejectedError(java.util.List<String> invalidFields, String description) {
+            super("The authorization service refused action field(s) " + String.join(", ", invalidFields)
+                + (description == null || description.isEmpty() ? "" : ": " + description), 500);
+            this.invalidFields = java.util.List.copyOf(invalidFields);
+            this.description = description;
+        }
+
+        /**
+         * The field names the hosted service refused.
+         *
+         * @return the hosted {@code invalid_fields} list
+         */
+        public java.util.List<String> getInvalidFields() { return invalidFields; }
+
+        /**
+         * The hosted service's description of the accepted form.
+         *
+         * @return the hosted {@code error_description}, or {@code null}
+         */
+        public String getDescription() { return description; }
+    }
+
+    /**
+     * 2.1.0: the configured {@link ActionMoney.Provider} threw, or the request
+     * body it needs could not be read. The call fails before verify: a money
+     * value the app meant the person to sign never vanishes silently. The
+     * message is fixed; the app's own exception is kept on
+     * {@link #getAppError()} only, never as {@link #getCause()}, so a cause
+     * walk never mistakes it for this call's error. Status code 500.
+     */
+    public static class ActionMoneyOptionError extends AgentAdmitException {
+        /** The fixed message, the same for every cause. */
+        public static final String MESSAGE = "The amount, currency or payee of this action could not be read.";
+        private final transient Throwable appError;
+
+        /**
+         * Create a new ActionMoneyOptionError.
+         *
+         * @param appError the app's exception, or {@code null} (for example an unreadable body)
+         */
+        public ActionMoneyOptionError(Throwable appError) {
+            super(MESSAGE, 500);
+            this.appError = appError;
+        }
+
+        /**
+         * The exception the app's provider threw, kept privately.
+         *
+         * @return the app's exception, or {@code null}
+         */
+        public Throwable getAppError() { return appError; }
+    }
 }

@@ -230,6 +230,7 @@ class PresenceTest {
         int status = 200;
         String contentType;
         final StringWriter body = new StringWriter();
+        boolean committed;
     }
 
     private static HttpServletRequest fakeRequest(Map<String, Object> attributes) {
@@ -257,6 +258,10 @@ class PresenceTest {
                 case "setContentType" -> { recorder.contentType = (String) args[0]; yield null; }
                 case "getContentType" -> recorder.contentType;
                 case "getWriter" -> new PrintWriter(recorder.body);
+                // As a container's response: a flush commits it (the aspect
+                // commits its refusals and checks that it did).
+                case "flushBuffer" -> { recorder.committed = true; yield null; }
+                case "isCommitted" -> recorder.committed;
                 case "toString" -> "FakeResponse";
                 case "hashCode" -> System.identityHashCode(proxy);
                 case "equals" -> proxy == args[0];

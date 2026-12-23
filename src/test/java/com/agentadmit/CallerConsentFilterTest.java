@@ -490,4 +490,203 @@ class CallerConsentFilterTest {
         assertEquals(403, resp.getStatus());
         assertTrue(resp.getContentAsString().contains("consent_not_granted"));
     }
+
+    @Test
+    void aForwardFromARouteAgentAdmitFilterVerifiedKeepsNothingOfThatPass() throws Exception {
+        String first = "{\"active\":true,\"user_id\":\"user_0\",\"connection_id\":\"conn_0\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true}}";
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        MockFilterChain firstChain = new MockFilterChain();
+        new AgentAdmitFilter(configWith(), new OneResponseIntrospectionClient(stubResponse(200, first)),
+            r -> "write:payments", options)
+            .doFilter(agentRequest(), new MockHttpServletResponse(), firstChain);
+        jakarta.servlet.http.HttpServletRequest passed =
+            (jakarta.servlet.http.HttpServletRequest) firstChain.getRequest();
+        assertNotNull(passed.getAttribute("agentadmit.actionConfirmation"));
+        assertEquals("row_A", passed.getAttribute("agentadmit.auditRowId"));
+        assertEquals("write:payments", passed.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE));
+        assertEquals(Boolean.TRUE, passed.getAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE));
+        Object firstRecord = passed.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
+        assertNotNull(firstRecord, "the first filter recorded the call it accepted");
+
+        // The forward: another route, verified by this filter on the same request.
+        MockFilterChain second = new MockFilterChain();
+        filter(stubResponse(200, ACTIVE_BODY), null, CallerConsentFilter.Options.defaults())
+            .doFilter(passed, new MockHttpServletResponse(), second);
+        jakarta.servlet.http.HttpServletRequest again =
+            (jakarta.servlet.http.HttpServletRequest) second.getRequest();
+        assertNotNull(again, "the second call is accepted");
+        assertEquals("user_1", again.getAttribute("agentadmit.userId"));
+        for (String name : java.util.List.of("agentadmit.actionConfirmation", "agentadmit.auditRowId",
+                AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE, AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE,
+                AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE)) {
+            assertNull(again.getAttribute(name), name + " of the first pass is gone");
+        }
+        // Second read 12: the record now on the request is this filter's own
+        // acceptance, never the first filter's.
+        Object secondRecord = again.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
+        assertNotNull(secondRecord);
+        assertNotEquals(firstRecord, secondRecord);
+    }
+
+    /** Second read 11: a refused pass of this filter leaves nothing of an earlier verification. */
+    @Test
+    void aRefusedPassAfterAnAgentAdmitFilterPassLeavesNothingOfThatPass() throws Exception {
+        String first = "{\"active\":true,\"user_id\":\"user_0\",\"connection_id\":\"conn_0\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true}}";
+        String consentDenied = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"read:things\"],\"consent\":{\"granted\":false}}";
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.defaults()
+            .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
+            .forScopes(java.util.Set.of("write:payments"));
+        java.util.Map<String, HttpResponse<String>> refusals = new java.util.LinkedHashMap<>();
+        refusals.put("unknown token", stubResponse(401, "{\"active\":false,\"error\":\"invalid_token\"}"));
+        refusals.put("consent not granted", stubResponse(200, consentDenied));
+        for (java.util.Map.Entry<String, HttpResponse<String>> entry : refusals.entrySet()) {
+            MockFilterChain firstChain = new MockFilterChain();
+            new AgentAdmitFilter(configWith(), new OneResponseIntrospectionClient(stubResponse(200, first)),
+                r -> "write:payments", options)
+                .doFilter(agentRequest(), new MockHttpServletResponse(), firstChain);
+            jakarta.servlet.http.HttpServletRequest passed =
+                (jakarta.servlet.http.HttpServletRequest) firstChain.getRequest();
+            assertEquals("row_A", passed.getAttribute("agentadmit.auditRowId"));
+            passed.setAttribute("agentadmit.consent", java.util.Map.of("granted", true));
+
+            MockFilterChain refused = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter(entry.getValue(), null, CallerConsentFilter.Options.defaults()).doFilter(passed, resp, refused);
+            assertNull(refused.getRequest(), entry.getKey() + ": the chain does not continue");
+            assertTrue(resp.getStatus() >= 400, entry.getKey());
+            for (String name : java.util.List.of("agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
+                    "agentadmit.actionConfirmation", "agentadmit.auditRowId", "agentadmit.consent",
+                    AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE, AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE,
+                    AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE,
+                    AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE)) {
+                assertNull(passed.getAttribute(name), entry.getKey() + ": " + name + " of the first pass is gone");
+            }
+        }
+    }
+
+    /**
+     * Second read 12: the other direction. A route this filter granted
+     * consent on forwards to a route AgentAdmitFilter verifies: that pass,
+     * its resolver and its callbacks see no consent verdict of the first
+     * pass, accepted or refused.
+     */
+    @Test
+    void aForwardToARouteAgentAdmitFilterVerifiesKeepsNoConsentVerdictOfThisFilter() throws Exception {
+        String secondAccepted = "{\"active\":true,\"user_id\":\"user_2\",\"connection_id\":\"conn_2\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_B\"}";
+        java.util.Map<String, HttpResponse<String>> seconds = new java.util.LinkedHashMap<>();
+        seconds.put("accepted", stubResponse(200, secondAccepted));
+        seconds.put("refused", stubResponse(401, "{\"active\":false,\"error\":\"invalid_token\"}"));
+        for (java.util.Map.Entry<String, HttpResponse<String>> entry : seconds.entrySet()) {
+            MockFilterChain firstChain = new MockFilterChain();
+            MockHttpServletRequest req = agentRequest();
+            filter(stubResponse(200, ACTIVE_BODY), null, CallerConsentFilter.Options.defaults())
+                .doFilter(req, new MockHttpServletResponse(), firstChain);
+            assertNotNull(firstChain.getRequest(), "the first call is accepted");
+            assertNotNull(req.getAttribute("agentadmit.consent"), "with its consent verdict on the request");
+            assertNotNull(req.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE));
+
+            java.util.List<Object> seen = new java.util.ArrayList<>();
+            AgentAdmitFilter.Options options = AgentAdmitFilter.Options
+                .withActionSummary((r, b) -> { seen.add(r.getAttribute("agentadmit.consent")); return "Pay"; })
+                .withActionMoney((r, b) -> { seen.add(r.getAttribute("agentadmit.consent")); return ActionMoney.of("50.00", "USD"); });
+            MockFilterChain second = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            new AgentAdmitFilter(configWith(), new OneResponseIntrospectionClient(entry.getValue()),
+                r -> { seen.add(r.getAttribute("agentadmit.consent")); return "write:payments"; }, options)
+                .doFilter(req, resp, second);
+            assertEquals(3, seen.size(), entry.getKey() + ": resolver, money and summary all ran");
+            for (Object verdict : seen) {
+                assertNull(verdict, entry.getKey() + ": no earlier consent verdict is visible to the second pass");
+            }
+            assertNull(req.getAttribute("agentadmit.consent"), entry.getKey() + ": and none is left after it");
+            if (entry.getKey().equals("accepted")) {
+                assertNotNull(second.getRequest());
+                assertEquals("user_2", req.getAttribute("agentadmit.userId"));
+                assertEquals("row_B", req.getAttribute("agentadmit.auditRowId"));
+            } else {
+                assertNull(second.getRequest(), "the chain does not continue");
+                assertEquals(401, resp.getStatus());
+                assertNull(req.getAttribute("agentadmit.userId"));
+                assertNull(req.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE));
+            }
+        }
+    }
+
+    /**
+     * Second read 13: a later dispatch of the same request that carries no
+     * agent token (an internal forward that swapped the credential) is
+     * another caller class and another call. Nothing of the agent
+     * verification stays visible beside its own decision.
+     */
+    @Test
+    void aDispatchOfAnotherCallerClassKeepsNothingOfAnAgentVerification() throws Exception {
+        String accepted = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
+            + "\"scopes\":[\"write:payments\"],\"audit_row_id\":\"row_A\","
+            + "\"action_confirmation\":{\"action_session_id\":\"asess_abc\",\"consumed\":true},"
+            + "\"consent\":{\"caller_class\":\"external_agent\",\"granted\":true,\"source\":\"setting\"}}";
+        String inAppGranted = "{\"caller_class\":\"in_app_ai\",\"granted\":true,\"source\":\"setting\"}";
+        String humanDenied = "{\"caller_class\":\"human_session\",\"granted\":false,\"source\":\"setting\"}";
+        java.util.List<String> agentOnly = java.util.List.of("agentadmit.userId", "agentadmit.scopes",
+            "agentadmit.connectionId", "agentadmit.actionConfirmation", "agentadmit.auditRowId",
+            AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
+        for (String next : java.util.List.of("human deferred", "in-app AI granted", "human gated and refused")) {
+            // One request object across both dispatches; the second one has no agent token.
+            String[] authorization = {"Bearer ag_at_dummy_token"};
+            MockHttpServletRequest req = new MockHttpServletRequest() {
+                @Override public String getHeader(String name) {
+                    return "Authorization".equalsIgnoreCase(name) ? authorization[0] : super.getHeader(name);
+                }
+            };
+            MockFilterChain firstChain = new MockFilterChain();
+            filter(stubResponse(200, accepted), null, CallerConsentFilter.Options.defaults())
+                .doFilter(req, new MockHttpServletResponse(), firstChain);
+            assertNotNull(firstChain.getRequest(), "the agent call is accepted");
+            for (String name : agentOnly) assertNotNull(req.getAttribute(name), name);
+            Object agentVerdict = req.getAttribute("agentadmit.consent");
+            assertNotNull(agentVerdict);
+
+            authorization[0] = null;
+            CallerConsentFilter second = switch (next) {
+                case "human deferred" -> filter(null, null, CallerConsentFilter.Options.defaults());
+                case "in-app AI granted" -> filter(null, stubResponse(200, inAppGranted),
+                    new CallerConsentFilter.Options(r -> "user_9", r -> "in_app_ai", null, null, false));
+                default -> filter(null, stubResponse(200, humanDenied),
+                    new CallerConsentFilter.Options(r -> "user_9", null, null, null, true));
+            };
+            MockFilterChain secondChain = new MockFilterChain();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            second.doFilter(req, resp, secondChain);
+            for (String name : agentOnly) {
+                assertNull(req.getAttribute(name), next + ": " + name + " of the agent call is gone");
+            }
+            assertNotSame(agentVerdict, req.getAttribute("agentadmit.consent"), next);
+            switch (next) {
+                case "human deferred" -> {
+                    assertNotNull(secondChain.getRequest());
+                    assertEquals("user", req.getAttribute("agentadmit.authType"));
+                    assertNull(req.getAttribute("agentadmit.consent"), "no verdict was evaluated for this class");
+                }
+                case "in-app AI granted" -> {
+                    assertNotNull(secondChain.getRequest());
+                    assertEquals("in_app_ai", req.getAttribute("agentadmit.authType"));
+                    assertEquals("in_app_ai",
+                        ((Map<?, ?>) req.getAttribute("agentadmit.consent")).get("caller_class"));
+                }
+                default -> {
+                    assertNull(secondChain.getRequest(), "refused");
+                    assertEquals(403, resp.getStatus());
+                    assertNull(req.getAttribute("agentadmit.authType"));
+                    assertNull(req.getAttribute("agentadmit.consent"));
+                }
+            }
+        }
+    }
 }
