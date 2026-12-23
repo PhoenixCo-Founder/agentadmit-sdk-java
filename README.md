@@ -342,10 +342,19 @@ the handler aborts or no status class is observable, and outcome-reporting
 errors are logged without replacing your app's response. When the handler
 started asynchronous processing (the request reports `isAsyncStarted()` when
 the chain returns, as with a `DeferredResult` or a `Callable`), the status is
-not final yet: since 2.1.0 the filter registers an `AsyncListener` and reports
-once, when the async cycle completes, with the status the response has then.
-For confirm-each-time routes, use
-`Options.withActionSummaryAndOutcomeReporting(...)`.
+not final yet, and since 2.1.0 the filter reports nothing for that call:
+report it yourself with `reportOutcome` and the `agentadmit.auditRowId`
+request attribute once your result is known. For confirm-each-time routes,
+use `Options.withActionSummaryAndOutcomeReporting(...)`.
+
+Dispatcher types: Spring Boot registers a filter bean for `REQUEST`
+dispatches only, so the filter runs once per request. If you register it for
+`ASYNC` dispatches too, the pass that renders an asynchronous handler's
+result is not verified a second time when it has the same token, method, path
+and scope as the call this filter accepted on the request (a second verify
+would find a confirm-each-time confirmation already used), and nothing is
+reported for it. An asynchronous dispatch to any other route is verified like
+a new call.
 
 ## Confirm Each Time (Exercise-Time Human Confirmation)
 
@@ -490,6 +499,10 @@ The filter resolves the route's scope once, before your callbacks run, and
 sets it on the request as `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE`, so a
 callback tells the routes apart by scope, without comparing paths.
 
+The example reads the body with Jackson 2 (`com.fasterxml.jackson.databind`,
+the mapper of a Spring Boot 3.5 app). The Jackson 3 form for a Spring Boot 4
+app follows it.
+
 ```java
 @Bean
 AgentAdmitFilter confirmEachTimeFilter(AgentAdmitConfig config,
@@ -546,6 +559,38 @@ public Payment pay(@RequestBody PaymentRequest request) { ... }
 public void deleteRecords(@RequestBody DeleteRequest request) { ... }
 ```
 
+With Jackson 3 (`tools.jackson.databind`, the default mapper of a Spring Boot
+4 app), `readTree` throws the unchecked `JacksonException`, so the two
+`try`/`catch (IOException)` blocks above do not compile there: leave them
+out. `textValue()` is deprecated in Jackson 3 and throws for a missing field,
+so read the values with `stringValue()` and test the optional payee first.
+The two callbacks become:
+
+```java
+// Jackson 3: tools.jackson.databind.JsonNode and ObjectMapper.
+AgentAdmitFilter.Options.withActionSummary((request, body) -> {
+        if ("delete:records".equals(
+                request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+            return "Delete the selected records";
+        }
+        return "Pay invoice " + mapper.readTree(body).path("invoice_number").asString();
+    })
+    .withActionMoney((request, body) -> {
+        if (!"write:payments".equals(
+                request.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE))) {
+            return null;
+        }
+        JsonNode p = mapper.readTree(body);
+        JsonNode payee = p.path("payee_name");
+        // stringValue() throws for a number and for a missing field, which
+        // fails the call; a missing or null payee sends none.
+        return ActionMoney.of(p.path("amount_text").stringValue(),
+            p.path("currency").stringValue(),
+            payee.isMissingNode() || payee.isNull() ? null : payee.stringValue());
+    })
+    .forScopes(Set.of("write:payments", "delete:records"));
+```
+
 - `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE` holds the scope the
   `RequiredScopeResolver` returned for the route, exactly as returned, and it
   is the value `forScopes` was decided on. The filter sets or removes it on
@@ -569,7 +614,10 @@ public void deleteRecords(@RequestBody DeleteRequest request) { ... }
   declared. A scope the resolver returns that is longer than 120 characters
   is cut to 120 for the verify call (a call that gives money on such a route
   is refused before verify) and is not recorded as the declared scope, so a
-  handler that needs the match is refused.
+  handler that needs the match is refused. With `forScopes`, a call whose
+  resolved scope is longer than 120 characters and begins with a scope in the
+  set is refused before verify (HTTP 500 `server_error`): cut to 120 it would
+  be sent as that scope.
 - Without `forScopes` the options apply on every request with an AgentAdmit
   token, as in 2.0: your providers then return `null` for routes that are not
   payments. The filter reads the raw body and replays it as a stream and a

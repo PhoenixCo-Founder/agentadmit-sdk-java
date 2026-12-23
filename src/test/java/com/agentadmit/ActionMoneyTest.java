@@ -807,7 +807,7 @@ class ActionMoneyTest {
     }
 
     @Test
-    void aResolvedScopeThatEqualsAForScopesScopeOnlyOnceShortenedNeverRunsTheHandler() throws Throwable {
+    void aResolvedScopeThatEqualsAForScopesScopeOnlyOnceShortenedIsRefusedBeforeVerify() throws Throwable {
         assertEquals(VerifyTelemetry.MAX_SCOPE_USED_LENGTH, S120.length());
         String granted = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
             + "\"scopes\":[\"" + S120 + "\"]}";
@@ -815,22 +815,53 @@ class ActionMoneyTest {
             .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
             .forScopes(java.util.Set.of(S120));
         // The resolver returns the configured scope plus a suffix: outside
-        // the set as returned, equal to it once shortened for the wire.
+        // the set as returned, equal to it once shortened for the wire. The
+        // hosted service is never asked under the wrong scope.
         Capturing client = new Capturing(stub(200, granted));
-        MockHttpServletResponse resp = new MockHttpServletResponse();
-        Object result = filterThenLongScopeHandler(r -> S120 + "-other", resp, options, client);
-        assertEquals(S120, client.bodies.get(0).get("scope_used"), "the wire value is the shortened scope");
-        assertFalse(client.bodies.get(0).containsKey("action_amount"), "no money was read for this call");
-        assertNull(result, "the handler does not run");
-        assertEquals(500, resp.getStatus());
-        assertEquals("server_error", json(resp).get("error"));
+        MockHttpServletResponse refused = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+        new AgentAdmitFilter(config(), client, r -> S120 + "-other", options).doFilter(post("{}"), refused, chain);
+        assertEquals(0, client.bodies.size(), "no hosted call under the shortened scope");
+        assertNull(chain.getRequest(), "the call is not passed on");
+        assertEquals(500, refused.getStatus());
+        assertEquals("server_error", json(refused).get("error"));
+        assertEquals(AgentAdmitFilter.SCOPE_TOO_LONG_MESSAGE, json(refused).get("error_description"));
+        // The same holds for a filter with a summary only.
+        Capturing summaryOnly = new Capturing(stub(200, granted));
+        MockFilterChain summaryChain = new MockFilterChain();
+        new AgentAdmitFilter(config(), summaryOnly, r -> S120 + "-other",
+            AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay").forScopes(java.util.Set.of(S120)))
+            .doFilter(post("{}"), new MockHttpServletResponse(), summaryChain);
+        assertEquals(0, summaryOnly.bodies.size());
+        assertNull(summaryChain.getRequest());
         // The resolver returns the scope itself: money is sent and the handler runs.
         Capturing exact = new Capturing(stub(200, granted));
         assertSame(PROCEEDED, filterThenLongScopeHandler(r -> S120, new MockHttpServletResponse(), options, exact));
         assertEquals("50.00", exact.bodies.get(0).get("action_amount"));
-        // A filter without forScopes and without money is unchanged.
+        // A long scope that begins with no scope of the set is outside it:
+        // verified under the shortened scope, without money, and the handler
+        // of a scope in the set does not run (no declared scope is recorded).
+        Capturing outside = new Capturing(stub(200, granted));
+        MockHttpServletResponse aspectResp = new MockHttpServletResponse();
+        assertNull(filterThenLongScopeHandler(r -> "z".repeat(130), aspectResp, options, outside));
+        assertEquals("z".repeat(120), outside.bodies.get(0).get("scope_used"));
+        assertFalse(outside.bodies.get(0).containsKey("action_amount"));
+        assertEquals(500, aspectResp.getStatus());
+        // A filter without forScopes and without money is unchanged: the
+        // call is verified under the shortened scope and the handler runs,
+        // and the declared scope is recorded only when it was sent whole.
+        Capturing plain = new Capturing(stub(200, granted));
         assertSame(PROCEEDED, filterThenLongScopeHandler(r -> S120 + "-other", new MockHttpServletResponse(),
-            AgentAdmitFilter.Options.defaults(), new Capturing(stub(200, granted))));
+            AgentAdmitFilter.Options.defaults(), plain));
+        assertEquals(S120, plain.bodies.get(0).get("scope_used"));
+        MockFilterChain longChain = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Capturing(stub(200, granted)), r -> S120 + "-other",
+            AgentAdmitFilter.Options.defaults()).doFilter(post("{}"), new MockHttpServletResponse(), longChain);
+        assertNull(longChain.getRequest().getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE));
+        MockFilterChain exactChain = new MockFilterChain();
+        new AgentAdmitFilter(config(), new Capturing(stub(200, granted)), r -> S120,
+            AgentAdmitFilter.Options.defaults()).doFilter(post("{}"), new MockHttpServletResponse(), exactChain);
+        assertEquals(S120, exactChain.getRequest().getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE));
     }
 
     private static String activeWithRow(String rowId) {
@@ -855,35 +886,213 @@ class ActionMoneyTest {
         assertEquals(List.of("row_B", "row_A"), reported, "B reports its row, then A its own, once each");
     }
 
-    @Test
-    void anAsyncHandlerIsReportedOnceWhenItCompletesWithTheStatusItHasThen() throws Throwable {
-        java.util.List<String> reported = new ArrayList<>();
-        class Reporting extends Capturing {
-            Reporting(HttpResponse<String> r) { super(r); }
-            @Override public OutcomeReport reportOutcome(String rowId, Outcome outcome, StatusClass statusClass) {
-                reported.add(rowId + ":" + outcome.name());
-                return null;
-            }
+    /** Records every outcome report as {@code row:OUTCOME}. */
+    private static class Reporting extends Capturing {
+        final java.util.List<String> reported = new ArrayList<>();
+        Reporting(HttpResponse<String> r) { super(r); }
+        @Override public OutcomeReport reportOutcome(String rowId, Outcome outcome, StatusClass statusClass) {
+            reported.add(rowId + ":" + outcome.name());
+            return null;
         }
+    }
+
+    @Test
+    void anAsyncHandlerIsNeverReportedAutomatically() throws Throwable {
         MockHttpServletRequest req = post("{}");
         req.setAsyncSupported(true);
         MockHttpServletResponse resp = new MockHttpServletResponse();
         // The handler starts async processing and returns with the default 200.
         jakarta.servlet.FilterChain startsAsync = (rq, rs) -> rq.startAsync();
-        new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_A"))), r -> "write:payments",
+        Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+        new AgentAdmitFilter(config(), client, r -> "write:payments",
             AgentAdmitFilter.Options.withOutcomeReporting())
             .doFilter(req, resp, startsAsync);
-        assertEquals(List.of(), reported, "nothing is reported while the handler is still running");
-        // It fails later; the container completes the cycle.
-        resp.setStatus(500);
-        req.getAsyncContext().complete();
-        assertEquals(List.of("row_A:" + IntrospectionClient.Outcome.FAILED.name()), reported);
+        assertEquals(List.of(), client.reported, "nothing is reported while the handler is still running");
+        org.springframework.mock.web.MockAsyncContext async =
+            (org.springframework.mock.web.MockAsyncContext) req.getAsyncContext();
+        assertTrue(async.getListeners().isEmpty(), "the filter leaves no listener behind");
+        // The write aborts after the 200 was committed: the container signals
+        // the error, then completes the cycle with the status unchanged.
+        for (jakarta.servlet.AsyncListener l : async.getListeners()) {
+            l.onError(new jakarta.servlet.AsyncEvent(async, new java.io.IOException("client went away")));
+        }
+        async.complete();
+        assertEquals(200, resp.getStatus());
+        assertEquals(List.of(), client.reported, "an aborted async response is never reported as executed");
+        // A clean completion is not reported either: the app reports it.
+        MockHttpServletRequest clean = post("{}");
+        clean.setAsyncSupported(true);
+        Reporting cleanClient = new Reporting(stub(200, activeWithRow("row_B")));
+        new AgentAdmitFilter(config(), cleanClient, r -> "write:payments",
+            AgentAdmitFilter.Options.withOutcomeReporting())
+            .doFilter(clean, new MockHttpServletResponse(), startsAsync);
+        clean.getAsyncContext().complete();
+        assertEquals(List.of(), cleanClient.reported);
+        assertEquals("row_B", clean.getAttribute("agentadmit.auditRowId"), "the row is there for the app's own report");
         // A handler that did not start async is reported at once, as before.
-        reported.clear();
-        new AgentAdmitFilter(config(), new Reporting(stub(200, activeWithRow("row_C"))), r -> "write:payments",
+        Reporting sync = new Reporting(stub(200, activeWithRow("row_C")));
+        new AgentAdmitFilter(config(), sync, r -> "write:payments",
             AgentAdmitFilter.Options.withOutcomeReporting())
             .doFilter(post("{}"), new MockHttpServletResponse(), new MockFilterChain());
-        assertEquals(List.of("row_C:" + IntrospectionClient.Outcome.EXECUTED.name()), reported);
+        assertEquals(List.of("row_C:" + IntrospectionClient.Outcome.EXECUTED.name()), sync.reported);
+    }
+
+    @org.springframework.web.bind.annotation.RestController
+    static class AsyncPaymentsController {
+        @org.springframework.web.bind.annotation.PostMapping("/api/payments")
+        public java.util.concurrent.Callable<String> pay() { return () -> "paid"; }
+
+        @org.springframework.web.bind.annotation.PostMapping("/api/deferred")
+        public org.springframework.web.context.request.async.DeferredResult<String> deferred() {
+            org.springframework.web.context.request.async.DeferredResult<String> result =
+                new org.springframework.web.context.request.async.DeferredResult<>();
+            result.setResult("deferred");
+            return result;
+        }
+    }
+
+    /** A filter mapped to REQUEST and ASYNC, through Spring MVC's own async redispatch. */
+    @Test
+    void theAsyncDispatchOfAnAcceptedCallIsNotVerifiedOrReportedAgain() throws Exception {
+        for (String path : List.of("/api/payments", "/api/deferred")) {
+            Reporting client = new Reporting(stub(200, activeWithRow("row_A")));
+            AgentAdmitFilter filter = new AgentAdmitFilter(config(), client, r -> "write:payments",
+                AgentAdmitFilter.Options.withActionSummaryAndOutcomeReporting((r, b) -> "Pay")
+                    .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD")));
+            org.springframework.test.web.servlet.MockMvc mvc =
+                org.springframework.test.web.servlet.setup.MockMvcBuilders
+                    .standaloneSetup(new AsyncPaymentsController()).addFilters(filter).build();
+            org.springframework.test.web.servlet.MvcResult started = mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                    .header("Authorization", "Bearer ag_at_dummy_token")
+                    .contentType("application/json").content("{\"amount_text\":\"50.00\"}")).andReturn();
+            assertTrue(started.getRequest().isAsyncStarted(), path + ": the handler went asynchronous");
+            assertEquals(1, client.bodies.size());
+            assertEquals("50.00", client.bodies.get(0).get("action_amount"));
+            started.getAsyncResult(5000);
+            org.springframework.test.web.servlet.MvcResult done = mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(started)).andReturn();
+            assertEquals(jakarta.servlet.DispatcherType.ASYNC, done.getRequest().getDispatcherType());
+            assertEquals(200, done.getResponse().getStatus(), path);
+            assertEquals(path.equals("/api/payments") ? "paid" : "deferred", done.getResponse().getContentAsString());
+            assertEquals(1, client.bodies.size(), path + ": the result's dispatch is not verified a second time");
+            assertEquals(List.of(), client.reported, path + ": an asynchronous handler is not reported automatically");
+        }
+    }
+
+    private static MockHttpServletRequest asyncPass(MockHttpServletRequest req) {
+        req.setDispatcherType(jakarta.servlet.DispatcherType.ASYNC);
+        return req;
+    }
+
+    @Test
+    void onlyTheSameCallOnAnAsyncDispatchSkipsVerify() throws Exception {
+        AgentAdmitFilter.Options options = AgentAdmitFilter.Options.withOutcomeReporting();
+        RequiredScopeResolver byPath = r -> r.getRequestURI().startsWith("/api/records") ? "delete:records" : "write:payments";
+
+        // The same call: passed on, no verify, no report, attributes kept.
+        Reporting same = new Reporting(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter filter = new AgentAdmitFilter(config(), same, byPath, options);
+        MockHttpServletRequest req = post("{}");
+        filter.doFilter(req, new MockHttpServletResponse(), new MockFilterChain());
+        same.reported.clear();
+        MockFilterChain passed = new MockFilterChain();
+        filter.doFilter(asyncPass(req), new MockHttpServletResponse(), passed);
+        assertSame(req, passed.getRequest(), "passed on as it is");
+        assertEquals(1, same.bodies.size());
+        assertEquals(List.of(), same.reported);
+        assertEquals("row_A", req.getAttribute("agentadmit.auditRowId"));
+
+        // A FORWARD of the same call is verified.
+        Reporting forward = new Reporting(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter forwardFilter = new AgentAdmitFilter(config(), forward, byPath, options);
+        MockHttpServletRequest forwarded = post("{}");
+        forwardFilter.doFilter(forwarded, new MockHttpServletResponse(), new MockFilterChain());
+        forwarded.setDispatcherType(jakarta.servlet.DispatcherType.FORWARD);
+        forwardFilter.doFilter(forwarded, new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(2, forward.bodies.size());
+
+        // An ASYNC dispatch to another route is verified under that route's scope.
+        Reporting other = new Reporting(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter otherFilter = new AgentAdmitFilter(config(), other, byPath, options);
+        MockHttpServletRequest moved = post("{}");
+        otherFilter.doFilter(moved, new MockHttpServletResponse(), new MockFilterChain());
+        moved.setRequestURI("/api/records/delete");
+        otherFilter.doFilter(asyncPass(moved), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(2, other.bodies.size());
+        assertEquals("delete:records", other.bodies.get(1).get("scope_used"));
+
+        // The same path under another method, scope or token is verified.
+        Reporting method = new Reporting(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter methodFilter = new AgentAdmitFilter(config(), method, byPath, options);
+        MockHttpServletRequest put = post("{}");
+        methodFilter.doFilter(put, new MockHttpServletResponse(), new MockFilterChain());
+        put.setMethod("PUT");
+        methodFilter.doFilter(asyncPass(put), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(2, method.bodies.size());
+
+        String[] scope = {"write:payments"};
+        Reporting scoped = new Reporting(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter scopedFilter = new AgentAdmitFilter(config(), scoped, r -> scope[0], options);
+        MockHttpServletRequest rescoped = post("{}");
+        scopedFilter.doFilter(rescoped, new MockHttpServletResponse(), new MockFilterChain());
+        scope[0] = "delete:records";
+        scopedFilter.doFilter(asyncPass(rescoped), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(2, scoped.bodies.size());
+
+        Reporting token = new Reporting(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter tokenFilter = new AgentAdmitFilter(config(), token, byPath, options);
+        MockHttpServletRequest retokened = post("{}");
+        tokenFilter.doFilter(retokened, new MockHttpServletResponse(), new MockFilterChain());
+        retokened.removeHeader("Authorization");
+        retokened.addHeader("Authorization", "Bearer ag_at_another_token");
+        tokenFilter.doFilter(asyncPass(retokened), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(2, token.bodies.size());
+
+        // Another filter's acceptance does not count for this filter.
+        Reporting first = new Reporting(stub(200, activeWithRow("row_A")));
+        Reporting second = new Reporting(stub(200, activeWithRow("row_B")));
+        MockHttpServletRequest shared = post("{}");
+        new AgentAdmitFilter(config(), first, byPath, options)
+            .doFilter(shared, new MockHttpServletResponse(), new MockFilterChain());
+        new AgentAdmitFilter(config(), second, byPath, options)
+            .doFilter(asyncPass(shared), new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(1, second.bodies.size(), "the second filter verifies: it accepted nothing on this request");
+
+        // A refused call leaves nothing behind: its ASYNC dispatch is verified.
+        Reporting refusing = new Reporting(stub(401, "{\"active\":false,\"error\":\"invalid_token\"}"));
+        AgentAdmitFilter refusingFilter = new AgentAdmitFilter(config(), refusing, byPath, options);
+        MockHttpServletRequest refusedReq = post("{}");
+        refusingFilter.doFilter(refusedReq, new MockHttpServletResponse(), new MockFilterChain());
+        int afterFirst = refusing.bodies.size();
+        assertTrue(afterFirst >= 1);
+        MockFilterChain notPassed = new MockFilterChain();
+        refusingFilter.doFilter(asyncPass(refusedReq), new MockHttpServletResponse(), notPassed);
+        assertTrue(refusing.bodies.size() > afterFirst, "verified again");
+        assertNull(notPassed.getRequest(), "and refused again");
+
+        // An accepted call whose later FORWARD pass is refused holds no
+        // acceptance any more: the ASYNC dispatch after it is verified.
+        class Switching extends Reporting {
+            HttpResponse<String> now;
+            Switching(HttpResponse<String> r) { super(r); now = r; }
+            @Override HttpResponse<String> sendIntrospectionRequest(String t, VerifyTelemetry v) {
+                super.sendIntrospectionRequest(t, v);
+                return now;
+            }
+        }
+        Switching switching = new Switching(stub(200, activeWithRow("row_A")));
+        AgentAdmitFilter switchingFilter = new AgentAdmitFilter(config(), switching, byPath, options);
+        MockHttpServletRequest twice = post("{}");
+        switchingFilter.doFilter(twice, new MockHttpServletResponse(), new MockFilterChain());
+        switching.now = stub(401, "{\"active\":false,\"error\":\"invalid_token\"}");
+        twice.setDispatcherType(jakarta.servlet.DispatcherType.FORWARD);
+        switchingFilter.doFilter(twice, new MockHttpServletResponse(), new MockFilterChain());
+        int beforeAsync = switching.bodies.size();
+        MockFilterChain afterRefusal = new MockFilterChain();
+        switchingFilter.doFilter(asyncPass(twice), new MockHttpServletResponse(), afterRefusal);
+        assertTrue(switching.bodies.size() > beforeAsync, "verified again after the refused pass");
+        assertNull(afterRefusal.getRequest());
     }
 
     @Test

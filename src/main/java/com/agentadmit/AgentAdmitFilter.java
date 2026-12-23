@@ -99,11 +99,14 @@ public class AgentAdmitFilter implements Filter {
      * @param reportOutcomeAfterResponse when true, the filter reports
      *        {@code executed} for final response status codes below 400 and
      *        {@code failed} for status codes 400 and above, after the app
-     *        response has completed normally (2.1.0: for a handler that
-     *        started asynchronous processing, once, when the async cycle
-     *        completes). Aborted/missing responses are
+     *        response has completed normally. Aborted/missing responses are
      *        never reported, and reporting failures are logged without
-     *        replacing the app response.
+     *        replacing the app response. 2.1.0: when the request reports
+     *        {@code isAsyncStarted()} as the chain returns (the handler
+     *        started asynchronous processing), the status is not final and
+     *        nothing is reported for that call; the app reports it with
+     *        {@link IntrospectionClient#reportOutcome} and the
+     *        {@code agentadmit.auditRowId} request attribute.
      * @param actionMoney 2.1.0: reads the amount, currency and payee of the
      *        action. Money needs the scope the route enforces: a call with
      *        money and no resolvable scope is refused (HTTP 500).
@@ -337,6 +340,27 @@ public class AgentAdmitFilter implements Filter {
      */
     public static final String ROUTE_SCOPE_ATTRIBUTE = "agentadmit.routeScope";
 
+    /**
+     * 2.1.0: the answer when a {@link Options#forScopes} filter resolves a
+     * scope longer than the wire cap whose first
+     * {@value VerifyTelemetry#MAX_SCOPE_USED_LENGTH} characters are a scope in
+     * the set: shortened for the verify call it would be sent as that scope.
+     */
+    static final String SCOPE_TOO_LONG_MESSAGE =
+        "The scope this route enforces is longer than 120 characters and cannot be sent unchanged.";
+
+    /**
+     * 2.1.0: the call this filter accepted on a request: who (a digest of the
+     * token, never the token), what (method, request URI, the scope the
+     * resolver returned) and which filter. Kept as a request attribute under
+     * this filter's own name so that an {@code ASYNC} dispatch of the SAME
+     * call (the container rendering an asynchronous handler's result) is not
+     * verified a second time. Any difference, or any other dispatcher type,
+     * is verified as usual.
+     */
+    private record VerifiedCall(AgentAdmitFilter filter, String tokenDigest, String method,
+                                String requestUri, String scope) { }
+
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
     static final String MONEY_WITHOUT_SCOPE_MESSAGE =
         "This route reports an amount, but the scope it enforces could not be determined.";
@@ -351,6 +375,9 @@ public class AgentAdmitFilter implements Filter {
     private final IntrospectionClient introspectionClient;
     private final RequiredScopeResolver scopeResolver;
     private final Options options;
+    /** Request attribute holding this filter's own {@link VerifiedCall}. */
+    private final String verifiedCallAttribute =
+        "agentadmit.verifiedCall." + Integer.toHexString(System.identityHashCode(this));
 
     /**
      * Construct the filter with required dependencies. The verify call
@@ -418,6 +445,18 @@ public class AgentAdmitFilter implements Filter {
      * request attributes for downstream controllers. Invalid tokens receive an
      * immediate error response.
      *
+     * <p><b>Dispatcher types (2.1.0).</b> Spring Boot registers a filter bean
+     * for {@code REQUEST} dispatches only, so the filter runs once per
+     * request. Registered for {@code ASYNC} too, the filter passes an
+     * {@code ASYNC} dispatch on without a verify call and without an outcome
+     * report when it carries the same token, method, request URI and resolved
+     * scope as the call this same filter accepted earlier on the request: it
+     * is the container rendering that call's asynchronous result, and a
+     * second verify would find a confirm-each-time confirmation already
+     * spent. An {@code ASYNC} dispatch that differs in any of the four, and
+     * every {@code FORWARD}, {@code INCLUDE} and {@code ERROR} dispatch, is
+     * verified like a new call.
+     *
      * {@inheritDoc}
      */
     @Override
@@ -458,6 +497,38 @@ public class AgentAdmitFilter implements Filter {
             boolean bodyRoute = options.actionSummary() != null || options.actionMoney() != null;
             final String scopeUsed = resolveScopeUsed(httpReq);
             setOrRemove(httpReq, ROUTE_SCOPE_ATTRIBUTE, scopeUsed);
+
+            // 2.1.0: the container dispatching the asynchronous result of the
+            // call this filter already accepted on this request. Verifying it
+            // again would spend nothing new and could refuse a finished call
+            // (a confirm-each-time confirmation is single-use), so it is
+            // passed on as it is: no verify, no body read, no report.
+            final VerifiedCall thisCall = new VerifiedCall(this,
+                VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                httpReq.getMethod(), httpReq.getRequestURI(), scopeUsed);
+            if (httpReq.getDispatcherType() == DispatcherType.ASYNC
+                    && thisCall.equals(httpReq.getAttribute(verifiedCallAttribute))) {
+                chain.doFilter(request, response);
+                return;
+            }
+            // Every other pass verifies, and holds no earlier acceptance
+            // until its own verify is accepted.
+            httpReq.removeAttribute(verifiedCallAttribute);
+
+            // 2.1.0: with a scope set, a resolved scope longer than the wire
+            // cap that begins with a scope in the set would be SENT as that
+            // scope, without the summary or money of its route. Refused here,
+            // before any hosted call.
+            if (options.bodyScopes() != null && scopeUsed != null
+                    && scopeUsed.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH
+                    && options.bodyScopes().contains(
+                        scopeUsed.substring(0, VerifyTelemetry.MAX_SCOPE_USED_LENGTH))) {
+                logger.warn("AgentAdmit: the route's scope is longer than {} characters and begins with a forScopes scope; call refused",
+                    VerifyTelemetry.MAX_SCOPE_USED_LENGTH);
+                writeError((HttpServletResponse) response, 500, "server_error", SCOPE_TOO_LONG_MESSAGE);
+                return;
+            }
+
             if (bodyRoute && options.bodyScopes() != null) {
                 bodyRoute = scopeUsed != null && options.bodyScopes().contains(scopeUsed);
             }
@@ -560,6 +631,9 @@ public class AgentAdmitFilter implements Filter {
                 setOrRemove(httpReq, "agentadmit.designatedAgent", result.designatedAgent());
                 setOrRemove(httpReq, "agentadmit.agentReported", result.agentReported());
                 ownAuditRowId = result.auditRowId();
+                // Accepted: an ASYNC dispatch of this same call is not
+                // verified again (see the dispatcher-types note above).
+                httpReq.setAttribute(verifiedCallAttribute, thisCall);
 
                 logger.debug("AgentAdmit: validated agent token for user={} scopes={}", 
                     result.userId(), result.scopes());
@@ -599,43 +673,12 @@ public class AgentAdmitFilter implements Filter {
         if (options.reportOutcomeAfterResponse()
                 && response instanceof HttpServletResponse httpResp
                 && request instanceof HttpServletRequest postReq) {
-            if (ownAuditRowId != null && postReq.isAsyncStarted()) {
-                reportWhenAsyncCompletes(postReq, httpResp, ownAuditRowId);
-            } else {
+            // 2.1.0: a handler that started asynchronous processing has no
+            // final status yet, and whether it ends well is not observable
+            // from here (an aborted write still completes the cycle with the
+            // status unchanged). Nothing is reported; the app reports it.
+            if (!postReq.isAsyncStarted()) {
                 reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
-            }
-        }
-    }
-
-    /**
-     * 2.1.0: the handler started asynchronous processing, so the status the
-     * response has when the chain returns is not final. The outcome is
-     * reported once, when the container completes the async cycle, against
-     * this pass's own row and with the status the response has then.
-     */
-    private void reportWhenAsyncCompletes(HttpServletRequest request, HttpServletResponse response,
-                                          String rowId) {
-        java.util.concurrent.atomic.AtomicBoolean reported = new java.util.concurrent.atomic.AtomicBoolean();
-        jakarta.servlet.AsyncListener listener = new jakarta.servlet.AsyncListener() {
-            @Override public void onComplete(jakarta.servlet.AsyncEvent event) {
-                if (reported.compareAndSet(false, true)) {
-                    reportAutomaticOutcome(request, response, rowId);
-                }
-            }
-            @Override public void onTimeout(jakarta.servlet.AsyncEvent event) { }
-            @Override public void onError(jakarta.servlet.AsyncEvent event) { }
-            @Override public void onStartAsync(jakarta.servlet.AsyncEvent event) {
-                // A new async cycle drops the listeners of the one before.
-                event.getAsyncContext().addListener(this);
-            }
-        };
-        try {
-            request.getAsyncContext().addListener(listener);
-        } catch (IllegalStateException e) {
-            // The cycle ended between the check and the registration: the
-            // status is final now.
-            if (reported.compareAndSet(false, true)) {
-                reportAutomaticOutcome(request, response, rowId);
             }
         }
     }
