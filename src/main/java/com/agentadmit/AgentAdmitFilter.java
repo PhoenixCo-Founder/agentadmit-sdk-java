@@ -350,16 +350,24 @@ public class AgentAdmitFilter implements Filter {
         "The scope this route enforces is longer than 120 characters and cannot be sent unchanged.";
 
     /**
-     * 2.1.0: the call this filter accepted on a request: who (a digest of the
-     * token, never the token), what (method, request URI, the scope the
-     * resolver returned) and which filter. Kept as a request attribute under
-     * this filter's own name so that an {@code ASYNC} dispatch of the SAME
-     * call (the container rendering an asynchronous handler's result) is not
-     * verified a second time. Any difference, or any other dispatcher type,
-     * is verified as usual.
+     * 2.1.0: the call the LAST accepted AgentAdmit verify on a request was
+     * for: which filter, who (a digest of the token, never the token) and
+     * what (method, request URI, query string, the scope the resolver
+     * returned). One record per request, under
+     * {@link #VERIFIED_CALL_ATTRIBUTE}; every verifying pass of this filter
+     * and of {@link CallerConsentFilter} removes it before it verifies, so it
+     * never outlives the verification the shared {@code agentadmit.*}
+     * attributes belong to.
      */
     private record VerifiedCall(AgentAdmitFilter filter, String tokenDigest, String method,
-                                String requestUri, String scope) { }
+                                String requestUri, String queryString, String scope) { }
+
+    /**
+     * 2.1.0: request attribute holding the {@link VerifiedCall} of the last
+     * accepted verify. Read only to decide whether an {@code ASYNC} dispatch
+     * is Spring MVC rendering the result of that same call.
+     */
+    static final String VERIFIED_CALL_ATTRIBUTE = "agentadmit.verifiedCall";
 
     /** 2.1.0: the answer when money is given on a route whose scope cannot be resolved. */
     static final String MONEY_WITHOUT_SCOPE_MESSAGE =
@@ -375,9 +383,6 @@ public class AgentAdmitFilter implements Filter {
     private final IntrospectionClient introspectionClient;
     private final RequiredScopeResolver scopeResolver;
     private final Options options;
-    /** Request attribute holding this filter's own {@link VerifiedCall}. */
-    private final String verifiedCallAttribute =
-        "agentadmit.verifiedCall." + Integer.toHexString(System.identityHashCode(this));
 
     /**
      * Construct the filter with required dependencies. The verify call
@@ -447,15 +452,25 @@ public class AgentAdmitFilter implements Filter {
      *
      * <p><b>Dispatcher types (2.1.0).</b> Spring Boot registers a filter bean
      * for {@code REQUEST} dispatches only, so the filter runs once per
-     * request. Registered for {@code ASYNC} too, the filter passes an
-     * {@code ASYNC} dispatch on without a verify call and without an outcome
-     * report when it carries the same token, method, request URI and resolved
-     * scope as the call this same filter accepted earlier on the request: it
-     * is the container rendering that call's asynchronous result, and a
-     * second verify would find a confirm-each-time confirmation already
-     * spent. An {@code ASYNC} dispatch that differs in any of the four, and
-     * every {@code FORWARD}, {@code INCLUDE} and {@code ERROR} dispatch, is
-     * verified like a new call.
+     * request. Registered for {@code ASYNC} too, the filter passes ONE kind
+     * of {@code ASYNC} dispatch on without a verify call and without an
+     * outcome report: the dispatch in which Spring MVC renders the result of
+     * an asynchronous handler (its {@code WebAsyncManager} on the request
+     * holds a concurrent result, so the handler method is not invoked again),
+     * and only when the token, method, request URI, query string and resolved
+     * scope are those of the call this same filter was the last to accept on
+     * the request. A second verify there would find a confirm-each-time
+     * confirmation already spent. Every other {@code ASYNC} dispatch (an
+     * {@code AsyncContext.dispatch} of the app's own, another route or query,
+     * a request another AgentAdmit filter verified in between, an app without
+     * Spring MVC) and every {@code FORWARD}, {@code INCLUDE} and
+     * {@code ERROR} dispatch is verified like a new call.
+     *
+     * <p><b>Scope resolver and the body (2.1.0).</b> With
+     * {@link Options#forScopes} the scope is resolved BEFORE the body is
+     * read, so the resolver must not read the request body. On a filter with
+     * a summary or money option and no scope set, the body is cached first
+     * and the resolver gets the replayable request, as before 2.1.0.
      *
      * {@inheritDoc}
      */
@@ -491,71 +506,71 @@ public class AgentAdmitFilter implements Filter {
             // only on a route in the set: every other route keeps its body
             // and form parameters as the container gives them.
             //
-            // 2.1.0: the scope is resolved ONCE per pass, before the body is
-            // touched and before the callbacks run; the callbacks read that
-            // same value from ROUTE_SCOPE_ATTRIBUTE.
-            boolean bodyRoute = options.actionSummary() != null || options.actionMoney() != null;
-            final String scopeUsed = resolveScopeUsed(httpReq);
-            setOrRemove(httpReq, ROUTE_SCOPE_ATTRIBUTE, scopeUsed);
-
-            // 2.1.0: the container dispatching the asynchronous result of the
-            // call this filter already accepted on this request. Verifying it
-            // again would spend nothing new and could refuse a finished call
-            // (a confirm-each-time confirmation is single-use), so it is
-            // passed on as it is: no verify, no body read, no report.
-            final VerifiedCall thisCall = new VerifiedCall(this,
-                VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
-                httpReq.getMethod(), httpReq.getRequestURI(), scopeUsed);
+            // 2.1.0: the scope is resolved before the callbacks run; the
+            // callbacks read that same value from ROUTE_SCOPE_ATTRIBUTE.
+            // 2.1.0: Spring MVC dispatching the asynchronous result of the
+            // call this filter was the last to accept on this request. The
+            // handler method is not invoked again on that dispatch, and a
+            // second verify could refuse a finished call (a confirm-each-time
+            // confirmation is single-use), so it is passed on as it is: no
+            // verify, no body read, no report. Decided before the body is
+            // touched: it was read on the first pass.
             if (httpReq.getDispatcherType() == DispatcherType.ASYNC
-                    && thisCall.equals(httpReq.getAttribute(verifiedCallAttribute))) {
+                    && httpReq.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
+                    && rendersConcurrentResult(httpReq)
+                    && accepted.equals(verifiedCall(httpReq, token, resolveScopeUsed(httpReq)))) {
                 chain.doFilter(request, response);
                 return;
             }
-            // Every other pass verifies, and holds no earlier acceptance
-            // until its own verify is accepted.
-            httpReq.removeAttribute(verifiedCallAttribute);
+            // Every other pass verifies, and the request holds no earlier
+            // acceptance until this verify is accepted.
+            httpReq.removeAttribute(VERIFIED_CALL_ATTRIBUTE);
+            // The call as the container handed it over (the wrapper below
+            // changes none of these values).
+            final HttpServletRequest original = httpReq;
 
-            // 2.1.0: with a scope set, a resolved scope longer than the wire
-            // cap that begins with a scope in the set would be SENT as that
-            // scope, without the summary or money of its route. Refused here,
-            // before any hosted call.
-            if (options.bodyScopes() != null && scopeUsed != null
-                    && scopeUsed.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH
-                    && options.bodyScopes().contains(
-                        scopeUsed.substring(0, VerifyTelemetry.MAX_SCOPE_USED_LENGTH))) {
-                logger.warn("AgentAdmit: the route's scope is longer than {} characters and begins with a forScopes scope; call refused",
-                    VerifyTelemetry.MAX_SCOPE_USED_LENGTH);
-                writeError((HttpServletResponse) response, 500, "server_error", SCOPE_TOO_LONG_MESSAGE);
-                return;
-            }
-
-            if (bodyRoute && options.bodyScopes() != null) {
-                bodyRoute = scopeUsed != null && options.bodyScopes().contains(scopeUsed);
-            }
+            boolean bodyRoute = options.actionSummary() != null || options.actionMoney() != null;
             byte[] body = null;
-            if (bodyRoute) {
-                try {
-                    CachedBodyHttpServletRequest cached =
-                        new CachedBodyHttpServletRequest(httpReq, options.maxBodyBytes());
+            final String scopeUsed;
+            if (bodyRoute && options.bodyScopes() == null) {
+                // No scope set: the options apply on every route, so the body
+                // is cached FIRST and the resolver gets the replayable
+                // request, as before 2.1.0 (a resolver that reads the body
+                // to tell operations apart keeps working).
+                CachedBodyHttpServletRequest cached = cacheBody(httpReq, (HttpServletResponse) response);
+                if (cached == null) return;
+                httpReq = cached;
+                request = cached;
+                body = cached.cachedBody();
+                scopeUsed = resolveScopeUsed(httpReq);
+                setOrRemove(httpReq, ROUTE_SCOPE_ATTRIBUTE, scopeUsed);
+            } else {
+                scopeUsed = resolveScopeUsed(httpReq);
+                setOrRemove(httpReq, ROUTE_SCOPE_ATTRIBUTE, scopeUsed);
+
+                // With a scope set, a resolved scope longer than the wire cap
+                // whose first 120 characters are exactly a scope in the set
+                // would be SENT as that scope, without the summary or money
+                // of its route. Refused here, before any hosted call.
+                if (options.bodyScopes() != null && scopeUsed != null
+                        && scopeUsed.length() > VerifyTelemetry.MAX_SCOPE_USED_LENGTH
+                        && options.bodyScopes().contains(
+                            scopeUsed.substring(0, VerifyTelemetry.MAX_SCOPE_USED_LENGTH))) {
+                    logger.warn("AgentAdmit: the route's scope is longer than {} characters and its first {} are a forScopes scope; call refused",
+                        VerifyTelemetry.MAX_SCOPE_USED_LENGTH, VerifyTelemetry.MAX_SCOPE_USED_LENGTH);
+                    writeError((HttpServletResponse) response, 500, "server_error", SCOPE_TOO_LONG_MESSAGE);
+                    return;
+                }
+
+                if (bodyRoute) {
+                    bodyRoute = scopeUsed != null && options.bodyScopes().contains(scopeUsed);
+                }
+                if (bodyRoute) {
+                    CachedBodyHttpServletRequest cached = cacheBody(httpReq, (HttpServletResponse) response);
+                    if (cached == null) return;
                     httpReq = cached;
                     request = cached;
                     body = cached.cachedBody();
-                } catch (CachedBodyHttpServletRequest.BodyTooLargeException e) {
-                    writeError((HttpServletResponse) response, 413, "request_too_large",
-                        "The request body is larger than this route accepts.");
-                    return;
-                } catch (IOException | RuntimeException e) {
-                    logger.debug("AgentAdmit: request body could not be read: {}", e.getClass().getName());
-                    if (options.actionMoney() != null) {
-                        httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
-                            new AgentAdmitException.ActionMoneyOptionError(null));
-                        writeError((HttpServletResponse) response, 500, "server_error",
-                            AgentAdmitException.ActionMoneyOptionError.MESSAGE);
-                    } else {
-                        writeError((HttpServletResponse) response, 400, "invalid_request",
-                            "The request body could not be read.");
-                    }
-                    return;
                 }
             }
 
@@ -631,9 +646,9 @@ public class AgentAdmitFilter implements Filter {
                 setOrRemove(httpReq, "agentadmit.designatedAgent", result.designatedAgent());
                 setOrRemove(httpReq, "agentadmit.agentReported", result.agentReported());
                 ownAuditRowId = result.auditRowId();
-                // Accepted: an ASYNC dispatch of this same call is not
-                // verified again (see the dispatcher-types note above).
-                httpReq.setAttribute(verifiedCallAttribute, thisCall);
+                // Accepted: Spring MVC's result dispatch of this same call
+                // is not verified again (see the dispatcher-types note above).
+                httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCall(original, token, scopeUsed));
 
                 logger.debug("AgentAdmit: validated agent token for user={} scopes={}", 
                     result.userId(), result.scopes());
@@ -680,6 +695,57 @@ public class AgentAdmitFilter implements Filter {
             if (!postReq.isAsyncStarted()) {
                 reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
             }
+        }
+    }
+
+    private VerifiedCall verifiedCall(HttpServletRequest request, String token, String scope) {
+        return new VerifiedCall(this,
+            VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+            request.getMethod(), request.getRequestURI(), request.getQueryString(), scope);
+    }
+
+    /**
+     * True when this dispatch is Spring MVC rendering the result of an
+     * asynchronous handler: the request's {@code WebAsyncManager} holds a
+     * concurrent result, which the handler adapter turns into the response
+     * WITHOUT invoking the handler method again. False for every other
+     * dispatch, and in an app without Spring MVC on the classpath.
+     */
+    private static boolean rendersConcurrentResult(HttpServletRequest request) {
+        try {
+            return request.getAttribute(
+                    org.springframework.web.context.request.async.WebAsyncUtils.WEB_ASYNC_MANAGER_ATTRIBUTE)
+                instanceof org.springframework.web.context.request.async.WebAsyncManager manager
+                && manager.hasConcurrentResult();
+        } catch (LinkageError | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Cache the request body, bounded. Returns {@code null} after writing
+     * the refusal when the body is too large or cannot be read whole.
+     */
+    private CachedBodyHttpServletRequest cacheBody(HttpServletRequest httpReq, HttpServletResponse response)
+            throws IOException {
+        try {
+            return new CachedBodyHttpServletRequest(httpReq, options.maxBodyBytes());
+        } catch (CachedBodyHttpServletRequest.BodyTooLargeException e) {
+            writeError(response, 413, "request_too_large",
+                "The request body is larger than this route accepts.");
+            return null;
+        } catch (IOException | RuntimeException e) {
+            logger.debug("AgentAdmit: request body could not be read: {}", e.getClass().getName());
+            if (options.actionMoney() != null) {
+                httpReq.setAttribute(ACTION_MONEY_ERROR_ATTRIBUTE,
+                    new AgentAdmitException.ActionMoneyOptionError(null));
+                writeError(response, 500, "server_error",
+                    AgentAdmitException.ActionMoneyOptionError.MESSAGE);
+            } else {
+                writeError(response, 400, "invalid_request",
+                    "The request body could not be read.");
+            }
+            return null;
         }
     }
 

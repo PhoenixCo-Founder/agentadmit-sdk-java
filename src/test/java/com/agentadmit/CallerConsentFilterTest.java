@@ -509,6 +509,8 @@ class CallerConsentFilterTest {
         assertEquals("row_A", passed.getAttribute("agentadmit.auditRowId"));
         assertEquals("write:payments", passed.getAttribute(AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE));
         assertEquals(Boolean.TRUE, passed.getAttribute(AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE));
+        assertNotNull(passed.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE),
+            "the first filter recorded the call it accepted");
 
         // The forward: another route, verified by this filter on the same request.
         MockFilterChain second = new MockFilterChain();
@@ -520,7 +522,8 @@ class CallerConsentFilterTest {
         assertEquals("user_1", again.getAttribute("agentadmit.userId"));
         for (String name : java.util.List.of("agentadmit.actionConfirmation", "agentadmit.auditRowId",
                 AgentAdmitFilter.DECLARED_SCOPE_ATTRIBUTE, AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE,
-                AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE)) {
+                AgentAdmitFilter.ACTION_MONEY_SENT_ATTRIBUTE, AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE,
+                AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE)) {
             assertNull(again.getAttribute(name), name + " of the first pass is gone");
         }
     }

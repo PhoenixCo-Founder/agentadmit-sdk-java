@@ -349,12 +349,14 @@ use `Options.withActionSummaryAndOutcomeReporting(...)`.
 
 Dispatcher types: Spring Boot registers a filter bean for `REQUEST`
 dispatches only, so the filter runs once per request. If you register it for
-`ASYNC` dispatches too, the pass that renders an asynchronous handler's
-result is not verified a second time when it has the same token, method, path
-and scope as the call this filter accepted on the request (a second verify
-would find a confirm-each-time confirmation already used), and nothing is
-reported for it. An asynchronous dispatch to any other route is verified like
-a new call.
+`ASYNC` dispatches too, one kind of `ASYNC` pass is not verified a second
+time: the dispatch in which Spring MVC renders the result of an asynchronous
+handler (a `Callable` or a `DeferredResult`), when it has the same token,
+method, path, query string and scope as the call this filter was the last to
+accept on the request. A second verify would find a confirm-each-time
+confirmation already used. Nothing is reported for that pass. Every other
+`ASYNC` dispatch, including one your own code makes with
+`AsyncContext.dispatch`, is verified like a new call.
 
 ## Confirm Each Time (Exercise-Time Human Confirmation)
 
@@ -495,7 +497,7 @@ scope is not in the set is verified without a digest and without a summary.
 The example covers two routes, one that pays an invoice and one that deletes
 records; only the first moves money.
 
-The filter resolves the route's scope once, before your callbacks run, and
+The filter resolves the route's scope before your callbacks run, and
 sets it on the request as `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE`, so a
 callback tells the routes apart by scope, without comparing paths.
 
@@ -615,9 +617,13 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   is cut to 120 for the verify call (a call that gives money on such a route
   is refused before verify) and is not recorded as the declared scope, so a
   handler that needs the match is refused. With `forScopes`, a call whose
-  resolved scope is longer than 120 characters and begins with a scope in the
-  set is refused before verify (HTTP 500 `server_error`): cut to 120 it would
-  be sent as that scope.
+  resolved scope is longer than 120 characters and whose first 120 characters
+  are exactly a scope in the set is refused before verify (HTTP 500
+  `server_error`): cut to 120 it would be sent as that scope.
+- With `forScopes` the scope is resolved before the body is read, so a custom
+  `RequiredScopeResolver` must not read the request body there. On a filter
+  with a summary or money option and no `forScopes`, the resolver runs after
+  the body is cached, as in 2.0, and may read it.
 - Without `forScopes` the options apply on every request with an AgentAdmit
   token, as in 2.0: your providers then return `null` for routes that are not
   payments. The filter reads the raw body and replays it as a stream and a
