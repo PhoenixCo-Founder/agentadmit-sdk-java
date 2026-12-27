@@ -688,7 +688,7 @@ public class AgentAdmitFilter implements Filter {
             // consent filter in front: one verify, one audit row. A route that
             // sends a summary, a digest or money asks more than that filter
             // did and is verified here.
-            if (consented != null && !bodyRoute && consented.answersFor(scopeUsed)) {
+            if (consented != null && !bodyRoute && consented.answersFor(original, scopeUsed)) {
                 consented.publish(httpReq, this);
                 setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE,
                     scopeUsed == null || scopeUsed.isBlank() ? null : scopeUsed);

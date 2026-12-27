@@ -10,6 +10,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -309,8 +310,8 @@ class ConsentGateOutcomeTest {
         };
         new CallerConsentFilter(config(), cutting, ledger(), options(cut + "tail", null)).doFilter(call(), response,
             (req, res) -> seen[0] = (ConsentedCall) req.getAttribute(ConsentedCall.ATTRIBUTE));
-        assertFalse(seen[0].answersFor(cut));
-        assertTrue(seen[0].answersFor(null));
+        assertFalse(seen[0].answersFor(call(), cut));
+        assertTrue(seen[0].answersFor(call(), null));
     }
 
     @Test
@@ -391,6 +392,41 @@ class ConsentGateOutcomeTest {
         chain(answer(200), consent(options(null, null)), scope()).doFilter(request, response);
         assertEquals(java.util.Arrays.asList(null, SCOPE),
             hosted.verifies.stream().map(VerifyTelemetry::scopeUsed).toList());
+    }
+
+    /** Both verified the call, so neither verifies its result, whatever dispatch the call was made in. */
+    @ParameterizedTest
+    @EnumSource(DispatcherType.class)
+    void theResultOfACallMadeInAnyDispatchIsVerifiedByNeither(DispatcherType kind) throws Exception {
+        Filter[] filters = {consent(options(null, null)), scope()};
+        MockHttpServletRequest request = call();
+        request.setDispatcherType(kind);
+        chain(answer(200), filters).doFilter(request, response);
+        assertEquals(2, hosted.verifies.size());
+
+        DispatchStateTest.resultDispatch(request);
+        Object[] row = new Object[1];
+        chain((req, res) -> row[0] = req.getAttribute("agentadmit.auditRowId"), filters).doFilter(request, response);
+        assertEquals("row-2", row[0]);
+        assertEquals(2, hosted.verifies.size());
+    }
+
+    /** An include inside the call, verified by the filter behind, leaves the consent filter its part in the result. */
+    @Test
+    void anIncludeInsideTheCallLeavesItsResultToNeither() throws Exception {
+        CallerConsentFilter gate = quietConsent();
+        AgentAdmitFilter behind = scope(SCOPE, null);
+        MockHttpServletRequest request = call();
+        chain((req, res) -> {
+            request.setDispatcherType(DispatcherType.INCLUDE);
+            behind.doFilter(req, res, answer(200));
+            request.setDispatcherType(DispatcherType.REQUEST);
+        }, gate, behind).doFilter(request, response);
+        assertEquals(2, hosted.verifies.size());
+
+        DispatchStateTest.resultDispatch(request);
+        chain(answer(200), gate, behind).doFilter(request, response);
+        assertEquals(2, hosted.verifies.size());
     }
 
     /** The recipe for a confirm-each-time route: the group here, the scope and the summary behind. */

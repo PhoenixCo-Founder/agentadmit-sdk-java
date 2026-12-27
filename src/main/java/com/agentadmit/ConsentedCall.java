@@ -18,10 +18,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link AgentAdmitFilter} behind it that would make exactly the same verify
  * call uses this answer, so the user's limits are spent once per call.
  *
- * <p>Only in a {@code REQUEST} dispatch, of which a request has one. A
- * forward or an include can hold another that looks like it, down to the
- * request object where a container uses the same one again, so in those each
- * filter verifies.
+ * <p>The answer is used in a {@code REQUEST} dispatch only, of which a request
+ * has one. A forward or an include can hold another that looks like it, down
+ * to the request object where a container uses the same one again, so in those
+ * each filter verifies. Which filters accepted the call is kept in every
+ * dispatch: none of them verifies the dispatch that renders its result.
  */
 final class ConsentedCall {
 
@@ -62,14 +63,14 @@ final class ConsentedCall {
     }
 
     /**
-     * In a {@code REQUEST} dispatch, the live call of this same client, token,
-     * method, address and attestation, or {@code null}.
+     * The live call of this same client, token, method, address and
+     * attestation, or {@code null}. Whether its answer may be used is for
+     * {@link #answersFor}.
      */
     static ConsentedCall of(HttpServletRequest request, IntrospectionClient client, String token) {
         return request.getAttribute(ATTRIBUTE) instanceof ConsentedCall call
             && !call.ended
             && call.client == client
-            && request.getDispatcherType() == DispatcherType.REQUEST
             && java.util.Objects.equals(call.attestationId, VerifyTelemetry.actionAttestationId(request))
             && AgentAdmitFilter.isSameCall(call.verifiedCall, request, token)
             ? call : null;
@@ -77,7 +78,8 @@ final class ConsentedCall {
 
     /**
      * A filter behind the consent filter verified this same call itself, since
-     * its verify asked more (another scope, a summary, money).
+     * its verify asked more (another scope, a summary, money) or this is a
+     * forward or an include.
      * Nothing goes by the consent filter's answer from here on, but the
      * dispatch that renders the call's asynchronous result is verified by
      * neither.
@@ -88,11 +90,13 @@ final class ConsentedCall {
     }
 
     /**
-     * True when a verify call declaring {@code scope} would ask nothing this
-     * one did not: the same scope, or none at all.
+     * True in a {@code REQUEST} dispatch when a verify call declaring
+     * {@code scope} would ask nothing this one did not: the same scope, or
+     * none at all.
      */
-    boolean answersFor(String scope) {
-        return scope == null || scope.isBlank() || scope.equals(scopeUsed);
+    boolean answersFor(HttpServletRequest request, String scope) {
+        return request.getDispatcherType() == DispatcherType.REQUEST
+            && (scope == null || scope.isBlank() || scope.equals(scopeUsed));
     }
 
     /**
