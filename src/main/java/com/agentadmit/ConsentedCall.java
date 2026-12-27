@@ -92,15 +92,14 @@ final class ConsentedCall {
     }
 
     /**
-     * {@code filter}, behind the consent filter, verified this same call
-     * itself, since its verify asked more (another scope, a summary, money).
+     * A filter behind the consent filter verified this same call itself, since
+     * its verify asked more (another scope, a summary, money).
      * Nothing goes by the consent filter's answer from here on, but the
      * dispatch that renders the call's asynchronous result is verified by
      * neither.
      */
-    void verifiedAgainBy(Object filter, HttpServletRequest request) {
+    void supersededIn(HttpServletRequest request) {
         ended = true;
-        sharers.add(filter);
         request.setAttribute(ATTRIBUTE, this);
     }
 
