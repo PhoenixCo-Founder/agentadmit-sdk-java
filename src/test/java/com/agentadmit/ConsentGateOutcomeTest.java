@@ -352,7 +352,7 @@ class ConsentGateOutcomeTest {
         MockHttpServletRequest request = call();
         assertThrows(ServletException.class, () -> quietConsent().doFilter(request, response,
             (req, res) -> { throw new ServletException("x"); }));
-        assertNull(ConsentedCall.of(request, client, "ag_at_one", this));
+        assertNull(ConsentedCall.of(request, client, "ag_at_one"));
     }
 
     @Test
@@ -374,7 +374,7 @@ class ConsentGateOutcomeTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"REQUEST,1", "FORWARD,1", "INCLUDE,2", "ERROR,2", "ASYNC,2"})
+    @CsvSource({"REQUEST,1", "FORWARD,2", "INCLUDE,2", "ERROR,2", "ASYNC,2"})
     void bothFiltersInOneDispatch(DispatcherType kind, int verifies) throws Exception {
         MockHttpServletRequest request = call();
         request.setDispatcherType(kind);
@@ -383,25 +383,14 @@ class ConsentGateOutcomeTest {
         assertEquals(verifies, hosted.outcomes.size());
     }
 
-    /** A container hands a nested dispatch a request object of its own. */
+    /** The arrangement for a confirm-each-time route reached by a forward: the scope is declared once. */
     @Test
-    void aForwardInsideAForwardIsItsOwnCall() throws Exception {
+    void aForwardedCallDeclaresItsScopeOnceWhenOnlyOneFilterNamesIt() throws Exception {
         MockHttpServletRequest request = call();
         request.setDispatcherType(DispatcherType.FORWARD);
-        FilterChain forwards = (req, res) -> scope(SCOPE, null).doFilter(
-            new jakarta.servlet.http.HttpServletRequestWrapper((HttpServletRequest) req), res, answer(200));
-        quietConsent().doFilter(request, response, forwards);
-        assertEquals(2, hosted.verifies.size());
-    }
-
-    /** Also where the container uses the same request object again. */
-    @Test
-    void aFilterGoesByAForwardedCallOnce() throws Exception {
-        MockHttpServletRequest request = call();
-        request.setDispatcherType(DispatcherType.FORWARD);
-        AgentAdmitFilter inner = scope(SCOPE, null);
-        quietConsent().doFilter(request, response, chain(answer(200), inner, inner));
-        assertEquals(2, hosted.verifies.size());
+        chain(answer(200), consent(options(null, null)), scope()).doFilter(request, response);
+        assertEquals(java.util.Arrays.asList(null, SCOPE),
+            hosted.verifies.stream().map(VerifyTelemetry::scopeUsed).toList());
     }
 
     /** The recipe for a confirm-each-time route: the group here, the scope and the summary behind. */

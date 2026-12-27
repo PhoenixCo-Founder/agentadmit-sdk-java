@@ -1,7 +1,6 @@
 package com.agentadmit;
 
 import jakarta.servlet.DispatcherType;
-import jakarta.servlet.ServletRequest;
 import jakarta.servlet.http.HttpServletRequest;
 
 import java.util.ArrayList;
@@ -19,11 +18,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link AgentAdmitFilter} behind it that would make exactly the same verify
  * call uses this answer, so the user's limits are spent once per call.
  *
- * <p>Only within the dispatch the consent filter verified. A request has one
- * {@code REQUEST} dispatch. A {@code FORWARD} can hold another that looks
- * like it (type, address, query), so there the filter behind has to receive
- * the very request object the consent filter handed on, and goes by the call
- * once. Includes, error and async dispatches are verified by each filter.
+ * <p>Only in a {@code REQUEST} dispatch, of which a request has one. A
+ * forward or an include can hold another that looks like it, down to the
+ * request object where a container uses the same one again, so in those each
+ * filter verifies.
  */
 final class ConsentedCall {
 
@@ -39,8 +37,6 @@ final class ConsentedCall {
     private final AtomicBoolean claimed = new AtomicBoolean();
     private final Set<Object> sharers =
         Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
-    private final DispatcherType dispatch;
-    private volatile ServletRequest handedOn;
     private volatile boolean ended;
 
     /**
@@ -53,7 +49,6 @@ final class ConsentedCall {
                   String auditRowId) {
         this.sharers.add(filter);
         this.client = client;
-        this.dispatch = request.getDispatcherType();
         this.verifiedCall = request.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
         this.attestationId = VerifyTelemetry.actionAttestationId(request);
         this.scopeUsed = scopeUsed;
@@ -66,29 +61,18 @@ final class ConsentedCall {
         request.setAttribute(ATTRIBUTE, this);
     }
 
-    /** The request object the consent filter passes down its chain. */
-    void handOn(ServletRequest request) {
-        handedOn = request;
-    }
-
     /**
-     * The live call of this same dispatch, client, token, method, address and
-     * attestation that {@code filter} may go by, or {@code null}.
+     * In a {@code REQUEST} dispatch, the live call of this same client, token,
+     * method, address and attestation, or {@code null}.
      */
-    static ConsentedCall of(HttpServletRequest request, IntrospectionClient client, String token, Object filter) {
+    static ConsentedCall of(HttpServletRequest request, IntrospectionClient client, String token) {
         return request.getAttribute(ATTRIBUTE) instanceof ConsentedCall call
             && !call.ended
             && call.client == client
-            && call.isDispatchOf(request, filter)
+            && request.getDispatcherType() == DispatcherType.REQUEST
             && java.util.Objects.equals(call.attestationId, VerifyTelemetry.actionAttestationId(request))
             && AgentAdmitFilter.isSameCall(call.verifiedCall, request, token)
             ? call : null;
-    }
-
-    private boolean isDispatchOf(HttpServletRequest request, Object filter) {
-        if (request.getDispatcherType() != dispatch) return false;
-        return dispatch == DispatcherType.REQUEST
-            || (dispatch == DispatcherType.FORWARD && request == handedOn && !sharers.contains(filter));
     }
 
     /**

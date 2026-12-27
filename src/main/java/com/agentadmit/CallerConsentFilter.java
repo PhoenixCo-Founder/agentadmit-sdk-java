@@ -60,8 +60,9 @@ import java.util.function.Function;
  * the ledger.
  *
  * <p><b>With an {@link AgentAdmitFilter} behind it.</b> Since 2.1.0 a call
- * both filters see is verified once when they name the same scope (or that
- * filter names none). On a confirm-each-time route whose action summary or
+ * both filters see in a {@code REQUEST} dispatch is verified once when they
+ * share the introspection client, name the same scope (or that filter names
+ * none), and that filter sends no summary, digest or money. On a confirm-each-time route whose action summary or
  * money that filter sends, give the scope to that filter only and leave
  * {@code requiredScope} out here: this filter sends no summary, digest or
  * money, so a confirmation its own scoped verify asks for would not cover
@@ -72,10 +73,13 @@ import java.util.function.Function;
  * confirmation can be asked for, or spent, on a call the group then refuses
  * (the refused call never reaches the app).
  *
- * <p>One verify covers both filters in a {@code REQUEST} dispatch, and in a
- * {@code FORWARD} when no filter between them wraps the request. In an
- * {@code INCLUDE}, {@code ERROR} or {@code ASYNC} dispatch each filter
- * verifies for itself.
+ * <p>In a {@code FORWARD}, {@code INCLUDE}, {@code ERROR} or {@code ASYNC}
+ * dispatch each filter makes its own verify call. A confirm-each-time route
+ * reached that way needs the same arrangement: the scope on one filter only,
+ * or the second verify finds the confirmation spent. The one exception is the
+ * next paragraph's: the dispatch that renders the asynchronous result of a
+ * call this filter accepted, also when the filter behind it verified that
+ * call again.
  *
  * <p><b>Dispatcher types (2.1.0).</b> Registered for {@code ASYNC}
  * dispatches as well as {@code REQUEST}, the filter passes on, without a
@@ -383,10 +387,8 @@ public class CallerConsentFilter implements Filter {
                     && AgentAdmitFilter.isReportable(result.auditRowId()) && call.claimReport()) {
                 tracking = new AsyncTrackingHttpServletRequest(httpReq);
             }
-            ServletRequest next = tracking != null ? tracking : request;
-            call.handOn(next);
             try {
-                chain.doFilter(next, response);
+                chain.doFilter(tracking != null ? tracking : request, response);
             } finally {
                 call.end();
             }

@@ -530,7 +530,8 @@ public class AgentAdmitFilter implements Filter {
      * holds a concurrent result, so the handler method is not invoked again),
      * and only when the token, method, request URI and query string are
      * those of the call this same filter was the last to accept on the
-     * request. The resolver and the callbacks do not run on that pass (the
+     * request (or, behind a {@link CallerConsentFilter}, those of the call
+     * both filters accepted). The resolver and the callbacks do not run on that pass (the
      * body they may read was consumed on the first one). A second verify there would find a confirm-each-time
      * confirmation already spent. Every other {@code ASYNC} dispatch (an
      * {@code AsyncContext.dispatch} of the app's own, another route or query,
@@ -563,7 +564,10 @@ public class AgentAdmitFilter implements Filter {
      * this filter would ask nothing new: a {@code REQUEST} dispatch, same
      * client, token, method, address and confirmation header, the same scope or none, and no
      * summary, digest or money of this filter's own. The attributes the
-     * consent filter wrote are then what the handler reads.
+     * consent filter wrote are then what the handler reads. In every other
+     * dispatch each filter verifies for itself. The dispatch that renders the
+     * asynchronous result of a call both filters accepted, on one verify call
+     * or on two, is verified by neither.
      *
      * <p><b>Outcome reporting and async (2.1.0).</b> With outcome reporting
      * on, a call that will be reported goes down the chain in a request
@@ -627,7 +631,7 @@ public class AgentAdmitFilter implements Filter {
             // 2.1.0: a call the consent filter in front has just verified is
             // looked up before the removal and put back below, when this pass
             // would ask the hosted service nothing new.
-            consented = ConsentedCall.of(httpReq, introspectionClient, token, this);
+            consented = ConsentedCall.of(httpReq, introspectionClient, token);
             clearVerificationAttributes(httpReq);
             // The call as the container handed it over (the wrapper below
             // changes none of these values).
