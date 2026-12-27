@@ -38,6 +38,7 @@ final class ConsentedCall {
     private final AtomicBoolean claimed = new AtomicBoolean();
     private final Set<Object> sharers =
         Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private volatile boolean superseded;
     private volatile boolean ended;
 
     /**
@@ -77,25 +78,27 @@ final class ConsentedCall {
     }
 
     /**
-     * A filter behind the consent filter verified this same call itself, since
-     * its verify asked more (another scope, a summary, money) or this is a
-     * forward or an include.
-     * Nothing goes by the consent filter's answer from here on, but the
-     * dispatch that renders the call's asynchronous result is verified by
-     * neither.
+     * {@code filter}, behind the consent filter, verified and accepted this
+     * same call itself, since its verify asked more (another scope, a summary,
+     * money) or this is a forward or an include. Nothing goes by the consent
+     * filter's answer from here on, but while the chain runs the request keeps
+     * who accepted the call: the dispatch that renders its asynchronous result
+     * is verified by none of them.
      */
-    void supersededIn(HttpServletRequest request) {
-        ended = true;
+    void supersededBy(Object filter, HttpServletRequest request) {
+        superseded = true;
+        sharers.add(filter);
         request.setAttribute(ATTRIBUTE, this);
     }
 
     /**
      * True in a {@code REQUEST} dispatch when a verify call declaring
-     * {@code scope} would ask nothing this one did not: the same scope, or
-     * none at all.
+     * {@code scope} would ask nothing this one did not (the same scope, or
+     * none at all) and no filter has verified the call again since.
      */
     boolean answersFor(HttpServletRequest request, String scope) {
-        return request.getDispatcherType() == DispatcherType.REQUEST
+        return !superseded
+            && request.getDispatcherType() == DispatcherType.REQUEST
             && (scope == null || scope.isBlank() || scope.equals(scopeUsed));
     }
 

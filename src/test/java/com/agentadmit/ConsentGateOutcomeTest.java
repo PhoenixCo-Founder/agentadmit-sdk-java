@@ -429,6 +429,59 @@ class ConsentGateOutcomeTest {
         assertEquals(2, hosted.verifies.size());
     }
 
+    /** However often the filters behind verified the call, the ones that accepted it leave its result alone. */
+    @Test
+    void aCallVerifiedAgainBehindTheConsentFilterKeepsAllWhoAcceptedIt() throws Exception {
+        CallerConsentFilter gate = consent(options(null, null));
+        String[] now = {SCOPE};
+        AgentAdmitFilter behind = new AgentAdmitFilter(config(), client, r -> now[0]);
+        AgentAdmitFilter second = scope("other:x", null);
+        MockHttpServletRequest request = call();
+        chain((req, res) -> {
+            request.setDispatcherType(DispatcherType.INCLUDE);
+            now[0] = null;
+            behind.doFilter(req, res, answer(200));
+            now[0] = SCOPE;
+            request.setDispatcherType(DispatcherType.REQUEST);
+            second.doFilter(req, res, answer(200));
+        }, gate, behind).doFilter(request, response);
+        assertEquals(java.util.Arrays.asList(null, SCOPE, null, "other:x"),
+            hosted.verifies.stream().map(VerifyTelemetry::scopeUsed).toList());
+
+        DispatchStateTest.resultDispatch(request);
+        Object[] row = new Object[1];
+        chain((req, res) -> row[0] = req.getAttribute("agentadmit.auditRowId"), gate, behind, second)
+            .doFilter(request, response);
+        assertEquals("row-4", row[0]);
+        assertEquals(4, hosted.verifies.size());
+
+        chain(answer(200), scope(SCOPE, null)).doFilter(request, response);
+        assertEquals(5, hosted.verifies.size(), "a filter that did not accept the call verifies");
+        chain(answer(200), gate).doFilter(request, response);
+        assertEquals(6, hosted.verifies.size(), "and with it the call is over");
+    }
+
+    /** A pass that was refused behind the consent filter leaves nobody a part in the result. */
+    @Test
+    void aRefusalBehindTheConsentFilterEndsEveryPart() throws Exception {
+        CallerConsentFilter gate = quietConsent();
+        boolean[] refuse = {false};
+        AgentAdmitFilter behind = scope(SCOPE, AgentAdmitFilter.Options.defaults().withActionMoney((r, b) -> {
+            if (refuse[0]) throw new IllegalStateException("no money");
+            return null;
+        }));
+        MockHttpServletRequest request = call();
+        chain((req, res) -> {
+            refuse[0] = true;
+            behind.doFilter(req, res, answer(200));
+            refuse[0] = false;
+        }, gate, behind).doFilter(request, response);
+        int before = hosted.verifies.size();
+        DispatchStateTest.resultDispatch(request);
+        chain(answer(200), gate).doFilter(request, response);
+        assertEquals(before + 1, hosted.verifies.size());
+    }
+
     /** The recipe for a confirm-each-time route: the group here, the scope and the summary behind. */
     @Test
     void theResultOfACallBothFiltersVerifiedIsVerifiedByNeither() throws Exception {

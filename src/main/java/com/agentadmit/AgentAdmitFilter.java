@@ -782,7 +782,7 @@ public class AgentAdmitFilter implements Filter {
                 // Accepted: Spring MVC's result dispatch of this same call
                 // is not verified again (see the dispatcher-types note above).
                 httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCallOf(this, original, token));
-                if (consented != null) consented.supersededIn(httpReq);
+                if (consented != null) consented.supersededBy(this, httpReq);
                 // A call this pass will report: what goes down the chain
                 // remembers a startAsync (the body wrapper already does).
                 if (tracking == null && options.reportOutcomeAfterResponse()
