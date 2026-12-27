@@ -473,8 +473,11 @@ class ConsentGateOutcomeTest {
         MockHttpServletRequest request = call();
         chain((req, res) -> {
             refuse[0] = true;
-            behind.doFilter(req, res, answer(200));
+            behind.doFilter(req, res, (q, r) -> org.junit.jupiter.api.Assertions.fail("the refused pass reached the app"));
             refuse[0] = false;
+            assertEquals(500, ((HttpServletResponse) res).getStatus());
+            assertNull(req.getAttribute(ConsentedCall.ATTRIBUTE));
+            assertNull(req.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE));
         }, gate, behind).doFilter(request, response);
         int before = hosted.verifies.size();
         DispatchStateTest.resultDispatch(request);
