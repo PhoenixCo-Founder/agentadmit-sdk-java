@@ -10,7 +10,6 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -353,7 +352,7 @@ class ConsentGateOutcomeTest {
         MockHttpServletRequest request = call();
         assertThrows(ServletException.class, () -> quietConsent().doFilter(request, response,
             (req, res) -> { throw new ServletException("x"); }));
-        assertNull(ConsentedCall.of(request, client, "ag_at_one"));
+        assertNull(ConsentedCall.of(request, client, "ag_at_one", this));
     }
 
     @Test
@@ -374,14 +373,59 @@ class ConsentGateOutcomeTest {
         assertEquals(3, hosted.verifies.size(), "and with it the shared call is over");
     }
 
-    /** Nested includes and forwards to the same address look alike; each is verified. */
     @ParameterizedTest
-    @EnumSource(value = DispatcherType.class, names = {"INCLUDE", "FORWARD", "ERROR", "ASYNC"})
-    void aNestedDispatchOfTheSameKindIsItsOwnCall(DispatcherType kind) throws Exception {
+    @CsvSource({"REQUEST,1", "FORWARD,1", "INCLUDE,2", "ERROR,2", "ASYNC,2"})
+    void bothFiltersInOneDispatch(DispatcherType kind, int verifies) throws Exception {
         MockHttpServletRequest request = call();
         request.setDispatcherType(kind);
-        chain(answer(200), quietConsent(), scope(SCOPE, null)).doFilter(request, response);
+        chain(answer(200), consent(), scope()).doFilter(request, response);
+        assertEquals(verifies, hosted.verifies.size());
+        assertEquals(verifies, hosted.outcomes.size());
+    }
+
+    /** A container hands a nested dispatch a request object of its own. */
+    @Test
+    void aForwardInsideAForwardIsItsOwnCall() throws Exception {
+        MockHttpServletRequest request = call();
+        request.setDispatcherType(DispatcherType.FORWARD);
+        FilterChain forwards = (req, res) -> scope(SCOPE, null).doFilter(
+            new jakarta.servlet.http.HttpServletRequestWrapper((HttpServletRequest) req), res, answer(200));
+        quietConsent().doFilter(request, response, forwards);
         assertEquals(2, hosted.verifies.size());
+    }
+
+    /** Also where the container uses the same request object again. */
+    @Test
+    void aFilterGoesByAForwardedCallOnce() throws Exception {
+        MockHttpServletRequest request = call();
+        request.setDispatcherType(DispatcherType.FORWARD);
+        AgentAdmitFilter inner = scope(SCOPE, null);
+        quietConsent().doFilter(request, response, chain(answer(200), inner, inner));
+        assertEquals(2, hosted.verifies.size());
+    }
+
+    /** The recipe for a confirm-each-time route: the group here, the scope and the summary behind. */
+    @Test
+    void theResultOfACallBothFiltersVerifiedIsVerifiedByNeither() throws Exception {
+        AgentAdmitFilter paying = scope(SCOPE, AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay Alex"));
+        AgentAdmitFilter late = scope(null, null);
+        Filter[] filters = {consent(options(null, "money")), paying};
+        MockHttpServletRequest request = call();
+        chain((req, res) -> late.doFilter(req, res, answer(200)), filters).doFilter(request, response);
+        assertEquals(java.util.Arrays.asList(null, SCOPE, null),
+            hosted.verifies.stream().map(VerifyTelemetry::scopeUsed).toList(), "nothing goes by the first call any more");
+
+        hosted.verifies.clear();
+        MockHttpServletRequest again = call();
+        chain(answer(200), filters).doFilter(again, response);
+        DispatchStateTest.resultDispatch(again);
+        boolean[] ran = new boolean[1];
+        chain((req, res) -> ran[0] = "row-2".equals(req.getAttribute("agentadmit.auditRowId")), filters)
+            .doFilter(again, response);
+        assertTrue(ran[0]);
+        assertEquals(2, hosted.verifies.size());
+        chain(answer(200), consent()).doFilter(again, response);
+        assertEquals(3, hosted.verifies.size(), "another filter verifies");
     }
 
     // --- the scope group ----------------------------------------------------

@@ -627,7 +627,7 @@ public class AgentAdmitFilter implements Filter {
             // 2.1.0: a call the consent filter in front has just verified is
             // looked up before the removal and put back below, when this pass
             // would ask the hosted service nothing new.
-            consented = ConsentedCall.of(httpReq, introspectionClient, token);
+            consented = ConsentedCall.of(httpReq, introspectionClient, token, this);
             clearVerificationAttributes(httpReq);
             // The call as the container handed it over (the wrapper below
             // changes none of these values).
@@ -778,6 +778,7 @@ public class AgentAdmitFilter implements Filter {
                 // Accepted: Spring MVC's result dispatch of this same call
                 // is not verified again (see the dispatcher-types note above).
                 httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCallOf(this, original, token));
+                if (consented != null) consented.verifiedAgainBy(this, httpReq);
                 // A call this pass will report: what goes down the chain
                 // remembers a startAsync (the body wrapper already does).
                 if (tracking == null && options.reportOutcomeAfterResponse()

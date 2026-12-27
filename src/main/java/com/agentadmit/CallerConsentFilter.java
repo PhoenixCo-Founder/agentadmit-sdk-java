@@ -66,6 +66,16 @@ import java.util.function.Function;
  * {@code requiredScope} out here: this filter sends no summary, digest or
  * money, so a confirmation its own scoped verify asks for would not cover
  * them, and the agent's single-use confirmation would be spent here.
+ * The same holds with a {@code scopeGroup}: give the group to this filter
+ * and a confirm-each-time scope to the one behind it. The group is asked for
+ * after the verify call, whose answer names the owner, so with both here a
+ * confirmation can be asked for, or spent, on a call the group then refuses
+ * (the refused call never reaches the app).
+ *
+ * <p>One verify covers both filters in a {@code REQUEST} dispatch, and in a
+ * {@code FORWARD} when no filter between them wraps the request. In an
+ * {@code INCLUDE}, {@code ERROR} or {@code ASYNC} dispatch each filter
+ * verifies for itself.
  *
  * <p><b>Dispatcher types (2.1.0).</b> Registered for {@code ASYNC}
  * dispatches as well as {@code REQUEST}, the filter passes on, without a
@@ -366,15 +376,17 @@ public class CallerConsentFilter implements Filter {
             // While the chain runs, an AgentAdmitFilter behind this one goes
             // by this verification for the same call.
             String sent = telemetry.scopeUsed();
-            ConsentedCall call = new ConsentedCall(introspectionClient, httpReq,
+            ConsentedCall call = new ConsentedCall(this, introspectionClient, httpReq,
                 sent != null && sent.equals(options.requiredScope()) ? sent : null, result.auditRowId());
             AsyncTrackingHttpServletRequest tracking = null;
             if (options.reportOutcomeAfterResponse()
                     && AgentAdmitFilter.isReportable(result.auditRowId()) && call.claimReport()) {
                 tracking = new AsyncTrackingHttpServletRequest(httpReq);
             }
+            ServletRequest next = tracking != null ? tracking : request;
+            call.handOn(next);
             try {
-                chain.doFilter(tracking != null ? tracking : request, response);
+                chain.doFilter(next, response);
             } finally {
                 call.end();
             }
