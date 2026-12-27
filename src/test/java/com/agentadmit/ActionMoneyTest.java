@@ -1347,7 +1347,7 @@ class ActionMoneyTest {
      * Through Spring MVC's own dispatch: a refusal by the scope aspect on a
      * handler that carries @ResponseStatus keeps its status (MVC applies the
      * handler's success status after the method returns), the handler does
-     * not run, and the outcome is reported as failed.
+     * not run, and the outcome is reported by that status.
      */
     @Test
     void aRefusalByTheAspectKeepsItsStatusOnAHandlerWithAResponseStatus() throws Exception {
@@ -1355,6 +1355,7 @@ class ActionMoneyTest {
             .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
             .forScopes(java.util.Set.of("write:payments"));
         String failed = "row_A:" + IntrospectionClient.Outcome.FAILED.name();
+        String unknown = "row_A:" + IntrospectionClient.Outcome.UNKNOWN.name();
 
         // 2.1.0's own refusal: the lookup before dispatch found nothing.
         for (String path : List.of("/api/payments", "/api/payments/quiet")) {
@@ -1366,7 +1367,7 @@ class ActionMoneyTest {
             assertTrue(resp.isCommitted(), path);
             assertEquals("server_error", json(resp).get("error"), path);
             assertEquals(0, CREATED_INVOKED.get(), path + ": the handler does not run");
-            assertEquals(List.of(failed), client.reported, path);
+            assertEquals(List.of(unknown), client.reported, path);
         }
 
         // The older refusals end the same way. A token without the scope: 403.
@@ -1765,6 +1766,7 @@ class ActionMoneyTest {
             .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
             .forScopes(java.util.Set.of("write:payments"));
         String failed = "row_A:" + IntrospectionClient.Outcome.FAILED.name();
+        String unknown = "row_A:" + IntrospectionClient.Outcome.UNKNOWN.name();
         String otherScope = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
             + "\"scopes\":[\"read:things\"],\"audit_row_id\":\"row_A\"}";
 
@@ -1783,7 +1785,7 @@ class ActionMoneyTest {
                 assertEquals(500, resp.getStatus(), where + " " + path);
                 assertEquals("server_error", json(resp).get("error"), where + " " + path);
                 assertEquals(0, CREATED_INVOKED.get(), where + " " + path + ": the handler does not run");
-                assertEquals(List.of(failed), client.reported, where + " " + path);
+                assertEquals(List.of(unknown), client.reported, where + " " + path);
 
                 // The 403: a token without the scope.
                 client = new Reporting(stub(200, otherScope));
@@ -1828,7 +1830,7 @@ class ActionMoneyTest {
             assertEquals(ScopeEnforcementAspect.UNCOMMITTED_REFUSAL_REASON, resp.getErrorMessage(), path);
             assertEquals("", resp.getContentAsString(), path + ": the half-written refusal body is taken back");
             assertEquals(0, CREATED_INVOKED.get(), path);
-            assertEquals(List.of(failed), client.reported, path);
+            assertEquals(List.of(unknown), client.reported, path);
 
             client = new Reporting(stub(200, otherScope));
             resp = performThroughFilters(path, lazyFlushFilter(),

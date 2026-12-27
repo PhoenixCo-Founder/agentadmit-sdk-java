@@ -91,12 +91,17 @@ public class ConsentClient {
                 .timeout(Duration.ofSeconds(10))
                 .build();
             HttpResponse<String> response = sendConsentRequest(request);
-            if (response.statusCode() >= 400) {
+            if (response.statusCode() < 200 || response.statusCode() > 299) {
                 logger.error("AgentAdmit checkConsent returned {}", response.statusCode());
                 throw new AgentAdmitException("checkConsent failed", response.statusCode());
             }
             @SuppressWarnings("unchecked")
             Map<String, Object> verdict = objectMapper.readValue(response.body(), Map.class);
+            // 2.1.0: an answer that states no true or false is no answer.
+            if (verdict == null || !(verdict.get("granted") instanceof Boolean)) {
+                logger.error("AgentAdmit checkConsent answered without a verdict");
+                throw new AgentAdmitException("checkConsent failed", 502);
+            }
             return verdict;
         } catch (AgentAdmitException e) {
             throw e;
