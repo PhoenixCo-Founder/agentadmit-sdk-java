@@ -361,8 +361,9 @@ public class AgentAdmitException extends RuntimeException {
          * @param description   the hosted {@code error_description}, or {@code null}
          */
         public ActionFieldsRejectedError(java.util.List<String> invalidFields, String description) {
-            super("The authorization service refused action field(s) " + String.join(", ", invalidFields)
-                + (description == null || description.isEmpty() ? "" : ": " + description), 500);
+            // Fixed words and the field names only: the filter answers the
+            // agent with this message; the hosted text is on getDescription().
+            super("The authorization service refused action field(s) " + String.join(", ", invalidFields), 500);
             this.invalidFields = java.util.List.copyOf(invalidFields);
             this.description = description;
         }

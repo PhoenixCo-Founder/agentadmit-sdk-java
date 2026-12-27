@@ -252,7 +252,24 @@ class ActionMoneyTest {
             .doFilter(post("{}"), resp, new MockFilterChain());
         assertEquals(500, resp.getStatus());
         assertEquals("server_error", json(resp).get("error"));
-        assertTrue(((String) json(resp).get("error_description")).contains("action_amount"));
+        assertEquals("The authorization service refused action field(s) action_amount",
+            json(resp).get("error_description"), "the hosted free text stays with the app");
+    }
+
+    @Test
+    void theSummaryIsCutBetweenCharactersInUtf16Units() {
+        String a = "a".repeat(199);
+        String emoji = new String(Character.toChars(0x1F600));
+        for (String[] c : new String[][] {
+                {a + emoji + "z", a},
+                {a.substring(1) + emoji + "z", a.substring(1) + emoji},
+                {emoji.repeat(150), emoji.repeat(100)},
+                {a + " next", a},
+                {"  Pay invoice 1042  ", "Pay invoice 1042"}}) {
+            VerifyTelemetry t = new VerifyTelemetry("write:payments", null, null, false, null, null, c[0]);
+            assertEquals(c[1], t.actionSummary());
+            assertEquals(c[1], new VerifyTelemetry("write:payments", null, null, false, null, null, c[1]).actionSummary());
+        }
     }
 
     @Test
@@ -305,6 +322,9 @@ class ActionMoneyTest {
             AgentAdmitException.ConfirmationDeclinedDenial.class,
             () -> new Capturing(stub(200, declined)).verify("ag_at_x"));
         assertEquals("50.00", dd.getDeclined().amount());
+        assertEquals("USD", dd.getDeclined().currency());
+        assertEquals("50.00", dd.getDeclined().toWireMap().get("amount"));
+        assertEquals("USD", dd.getDeclined().toWireMap().get("currency"));
         assertNull(dd.getDeclined().payee());
         assertFalse(dd.getDeclined().toWireMap().containsKey("payee"));
     }
@@ -454,7 +474,10 @@ class ActionMoneyTest {
             assertTrue(declared[0].toLowerCase(java.util.Locale.ROOT).contains("charset=utf-8"), declared[0]);
             Map<String, Object> out = MAPPER.readValue(
                 new String(resp.getContentAsByteArray(), StandardCharsets.UTF_8), Map.class);
-            assertEquals("\u674e\u660e", ((Map<String, Object>) out.get(c[1])).get("payee"));
+            Map<String, Object> block = (Map<String, Object>) out.get(c[1]);
+            assertEquals("50.00", block.get("amount"), c[1]);
+            assertEquals("USD", block.get("currency"), c[1]);
+            assertEquals("\u674e\u660e", block.get("payee"), c[1]);
         }
     }
 

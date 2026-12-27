@@ -104,7 +104,7 @@ public record VerifyTelemetry(
         method = truncate(upper(blankToNull(method)), MAX_METHOD_LENGTH);
         actionAttestationId = truncate(trimToNull(actionAttestationId), MAX_ACTION_ATTESTATION_ID_LENGTH);
         requestDigest = truncate(trimToNull(requestDigest), MAX_REQUEST_DIGEST_LENGTH);
-        actionSummary = truncate(trimToNull(actionSummary), MAX_ACTION_SUMMARY_LENGTH);
+        actionSummary = capSummary(trimToNull(actionSummary));
     }
 
     /**
@@ -296,6 +296,14 @@ public record VerifyTelemetry(
 
     private static String upper(String value) {
         return value == null ? null : value.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    /** Cut to the limit in UTF-16 units (as the service counts), never inside a surrogate pair; trimmed at the cut. */
+    private static String capSummary(String value) {
+        if (value == null || value.length() <= MAX_ACTION_SUMMARY_LENGTH) return value;
+        int end = MAX_ACTION_SUMMARY_LENGTH;
+        if (Character.isSurrogatePair(value.charAt(end - 1), value.charAt(end))) end--;
+        return trimToNull(value.substring(0, end));
     }
 
     private static String truncate(String value, int max) {
