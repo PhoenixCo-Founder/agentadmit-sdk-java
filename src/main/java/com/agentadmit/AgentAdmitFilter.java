@@ -381,13 +381,6 @@ public class AgentAdmitFilter implements Filter {
     static final String VERIFIED_CALL_ATTRIBUTE = "agentadmit.verifiedCall";
 
     /**
-     * 2.1.0: request attribute holding the {@link AgentAdmitFilter} that went
-     * by the {@link VerifiedCall} of a {@link CallerConsentFilter} in front
-     * of it. The result dispatch of that call is this filter's own too.
-     */
-    static final String SHARED_CALL_ATTRIBUTE = "agentadmit.sharedCall";
-
-    /**
      * 2.1.0: every request attribute a verification writes. A verifying pass
      * of this filter or of {@link CallerConsentFilter} removes them all
      * BEFORE its resolver, its callbacks and its verify call run, so neither
@@ -401,7 +394,7 @@ public class AgentAdmitFilter implements Filter {
      * has cleared.)
      */
     static final String[] VERIFICATION_ATTRIBUTES = {
-        VERIFIED_CALL_ATTRIBUTE, SHARED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE,
+        VERIFIED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE,
         "agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
         "agentadmit.connectionId", "agentadmit.agentLabel", "agentadmit.presence",
         "agentadmit.actionConfirmation", "agentadmit.auditRowId",
@@ -567,8 +560,8 @@ public class AgentAdmitFilter implements Filter {
      *
      * <p><b>Behind a {@link CallerConsentFilter} (2.1.0).</b> A call that
      * filter has just verified and permitted is not verified again here when
-     * this filter would ask nothing new: same client, dispatch, token,
-     * method, address and confirmation header, the same scope or none, and no
+     * this filter would ask nothing new: a {@code REQUEST} dispatch, same
+     * client, token, method, address and confirmation header, the same scope or none, and no
      * summary, digest or money of this filter's own. The attributes the
      * consent filter wrote are then what the handler reads.
      *
@@ -692,8 +685,7 @@ public class AgentAdmitFilter implements Filter {
             // sends a summary, a digest or money asks more than that filter
             // did and is verified here.
             if (consented != null && !bodyRoute && consented.answersFor(scopeUsed)) {
-                consented.publish(httpReq);
-                setOrRemove(httpReq, SHARED_CALL_ATTRIBUTE, this);
+                consented.publish(httpReq, this);
                 setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE,
                     scopeUsed == null || scopeUsed.isBlank() ? null : scopeUsed);
                 setOrRemove(httpReq, ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
@@ -926,7 +918,7 @@ public class AgentAdmitFilter implements Filter {
     static boolean isResultDispatchOfAcceptedCall(Object filter, HttpServletRequest request, String token) {
         return request.getDispatcherType() == DispatcherType.ASYNC
             && request.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
-            && (accepted.filter() == filter || request.getAttribute(SHARED_CALL_ATTRIBUTE) == filter)
+            && (accepted.filter() == filter || ConsentedCall.isSharedBy(request, filter))
             && rendersConcurrentResult(request)
             && isSameCall(accepted, request, token);
     }

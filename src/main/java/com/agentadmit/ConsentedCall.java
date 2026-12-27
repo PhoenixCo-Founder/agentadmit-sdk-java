@@ -3,8 +3,13 @@ package com.agentadmit;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -12,6 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * the request while the chain behind that filter runs (2.1.0). An
  * {@link AgentAdmitFilter} behind it that would make exactly the same verify
  * call uses this answer, so the user's limits are spent once per call.
+ *
+ * <p>Only in a {@code REQUEST} dispatch, of which a request has one: two
+ * nested includes look alike (type, address and query are the outer
+ * request's), and each is a call of its own.
  */
 final class ConsentedCall {
 
@@ -20,12 +29,13 @@ final class ConsentedCall {
 
     private final IntrospectionClient client;
     private final Object verifiedCall;
-    private final DispatcherType dispatch;
     private final String attestationId;
     private final String scopeUsed;
     private final String auditRowId;
     private final Map<String, Object> attributes = new LinkedHashMap<>();
     private final AtomicBoolean claimed = new AtomicBoolean();
+    private final Set<Object> sharers =
+        Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     private volatile boolean ended;
 
     /**
@@ -36,26 +46,23 @@ final class ConsentedCall {
     ConsentedCall(IntrospectionClient client, HttpServletRequest request, String scopeUsed, String auditRowId) {
         this.client = client;
         this.verifiedCall = request.getAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE);
-        this.dispatch = request.getDispatcherType();
         this.attestationId = VerifyTelemetry.actionAttestationId(request);
         this.scopeUsed = scopeUsed;
         this.auditRowId = auditRowId;
         for (String name : AgentAdmitFilter.VERIFICATION_ATTRIBUTES) {
             Object value = request.getAttribute(name);
-            // A copy: the list handed to the app may be changed by it.
-            if (value instanceof java.util.List<?> list) value = new java.util.ArrayList<>(list);
-            if (value != null) attributes.put(name, value);
+            if (value != null) attributes.put(name, copyOf(value));
         }
         attributes.put(ATTRIBUTE, this);
         request.setAttribute(ATTRIBUTE, this);
     }
 
-    /** The live call of this same dispatch, client, token, method, address and attestation, or {@code null}. */
+    /** In a {@code REQUEST} dispatch, the live call of this same client, token, method, address and attestation, or {@code null}. */
     static ConsentedCall of(HttpServletRequest request, IntrospectionClient client, String token) {
         return request.getAttribute(ATTRIBUTE) instanceof ConsentedCall call
             && !call.ended
             && call.client == client
-            && call.dispatch == request.getDispatcherType()
+            && request.getDispatcherType() == DispatcherType.REQUEST
             && java.util.Objects.equals(call.attestationId, VerifyTelemetry.actionAttestationId(request))
             && AgentAdmitFilter.isSameCall(call.verifiedCall, request, token)
             ? call : null;
@@ -69,9 +76,33 @@ final class ConsentedCall {
         return scope == null || scope.isBlank() || scope.equals(scopeUsed);
     }
 
-    /** Put back what the consent filter wrote, whatever was changed since. */
-    void publish(HttpServletRequest request) {
-        attributes.forEach(request::setAttribute);
+    /**
+     * Put back what the consent filter wrote, whatever was changed since, for
+     * a filter that goes by this call. The app gets copies of its own.
+     */
+    void publish(HttpServletRequest request, Object filter) {
+        sharers.add(filter);
+        attributes.forEach((name, value) -> request.setAttribute(name, copyOf(value)));
+    }
+
+    /** True when {@code filter} went by the call this request still carries, also after its end. */
+    static boolean isSharedBy(HttpServletRequest request, Object filter) {
+        return request.getAttribute(ATTRIBUTE) instanceof ConsentedCall call && call.sharers.contains(filter);
+    }
+
+    /** Lists and maps, which an app can change, are copied to any depth. */
+    private static Object copyOf(Object value) {
+        if (value instanceof List<?> list) {
+            List<Object> copy = new ArrayList<>(list.size());
+            for (Object item : list) copy.add(copyOf(item));
+            return copy;
+        }
+        if (value instanceof Map<?, ?> map) {
+            Map<Object, Object> copy = new LinkedHashMap<>();
+            map.forEach((key, item) -> copy.put(key, copyOf(item)));
+            return copy;
+        }
+        return value;
     }
 
     String auditRowId() {

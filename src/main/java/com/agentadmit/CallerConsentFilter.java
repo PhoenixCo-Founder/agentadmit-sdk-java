@@ -59,6 +59,14 @@ import java.util.function.Function;
  * authenticated (hosted introspection); the in_app_ai path always evaluates
  * the ledger.
  *
+ * <p><b>With an {@link AgentAdmitFilter} behind it.</b> Since 2.1.0 a call
+ * both filters see is verified once when they name the same scope (or that
+ * filter names none). On a confirm-each-time route whose action summary or
+ * money that filter sends, give the scope to that filter only and leave
+ * {@code requiredScope} out here: this filter sends no summary, digest or
+ * money, so a confirmation its own scoped verify asks for would not cover
+ * them, and the agent's single-use confirmation would be spent here.
+ *
  * <p><b>Dispatcher types (2.1.0).</b> Registered for {@code ASYNC}
  * dispatches as well as {@code REQUEST}, the filter passes on, without a
  * second verify call or consent check, the dispatch in which Spring MVC

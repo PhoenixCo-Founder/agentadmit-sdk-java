@@ -10,6 +10,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -243,6 +244,7 @@ class ConsentGateOutcomeTest {
         AgentAdmitFilter scopeFilter = scope(SCOPE, AgentAdmitFilter.Options.withActionSummary((r, b) -> "x").forScopes(Set.of("pay:x")));
         Filter meddler = (req, res, next) -> {
             ((List<?>) req.getAttribute("agentadmit.scopes")).clear();
+            ((Map<?, ?>) req.getAttribute("agentadmit.consent")).clear();
             req.setAttribute("agentadmit.userId", "someone else");
             next.doFilter(req, res);
         };
@@ -257,9 +259,23 @@ class ConsentGateOutcomeTest {
             assertEquals(SCOPE, req.getAttribute(AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE));
             assertEquals(Set.of("pay:x"), req.getAttribute(AgentAdmitFilter.ACTION_BODY_SCOPES_ATTRIBUTE));
             ((HttpServletResponse) res).setStatus(200);
-        }, consent(), meddler, scopeFilter);
+        }, consent(), meddler, scopeFilter, meddler, scopeFilter);
         assertEquals(1, hosted.verifies.size());
         assertEquals(200, response.getStatus());
+    }
+
+    @Test
+    void nestedVerdictValuesAreCopiedToo() throws Exception {
+        hosted.inline = "{\"granted\":true,\"map\":{\"a\":{\"b\":1}},\"list\":[[1]]}";
+        Filter meddler = (req, res, next) -> {
+            Map<?, ?> verdict = (Map<?, ?>) req.getAttribute("agentadmit.consent");
+            ((Map<?, ?>) verdict.get("map")).clear();
+            ((List<?>) ((List<?>) verdict.get("list")).get(0)).clear();
+            next.doFilter(req, res);
+        };
+        run((req, res) -> assertEquals(Map.of("granted", true, "map", Map.of("a", Map.of("b", 1)), "list", List.of(List.of(1))),
+            req.getAttribute("agentadmit.consent")), consent(), meddler, scope(), meddler, scope());
+        assertEquals(1, hosted.verifies.size());
     }
 
     @Test
@@ -341,20 +357,31 @@ class ConsentGateOutcomeTest {
     }
 
     @Test
-    void theResultDispatchOfASharedCallIsVerifiedByNeitherFilter() throws Exception {
-        CallerConsentFilter outer = quietConsent();
-        AgentAdmitFilter inner = scope(SCOPE, null);
+    void theResultDispatchOfASharedCallIsVerifiedByNoneOfItsFilters() throws Exception {
+        Filter[] filters = {quietConsent(), scope(SCOPE, null), scope(SCOPE, null)};
         MockHttpServletRequest request = call();
-        chain(answer(200), outer, inner).doFilter(request, response);
+        chain(answer(200), filters).doFilter(request, response);
 
         DispatchStateTest.resultDispatch(request);
         boolean[] ran = new boolean[1];
-        chain((req, res) -> ran[0] = true, outer, inner).doFilter(request, response);
+        chain((req, res) -> ran[0] = true, filters).doFilter(request, response);
         assertTrue(ran[0]);
         assertEquals(1, hosted.verifies.size());
 
         chain(answer(200), scope(SCOPE, null)).doFilter(request, response);
         assertEquals(2, hosted.verifies.size(), "a filter that did not share the call verifies");
+        chain(answer(200), filters[1]).doFilter(request, response);
+        assertEquals(3, hosted.verifies.size(), "and with it the shared call is over");
+    }
+
+    /** Nested includes and forwards to the same address look alike; each is verified. */
+    @ParameterizedTest
+    @EnumSource(value = DispatcherType.class, names = {"INCLUDE", "FORWARD", "ERROR", "ASYNC"})
+    void aNestedDispatchOfTheSameKindIsItsOwnCall(DispatcherType kind) throws Exception {
+        MockHttpServletRequest request = call();
+        request.setDispatcherType(kind);
+        chain(answer(200), quietConsent(), scope(SCOPE, null)).doFilter(request, response);
+        assertEquals(2, hosted.verifies.size());
     }
 
     // --- the scope group ----------------------------------------------------

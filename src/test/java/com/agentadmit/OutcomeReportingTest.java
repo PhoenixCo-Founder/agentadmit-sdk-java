@@ -138,7 +138,7 @@ class OutcomeReportingTest {
     }
 
     @Test
-    void unknownOutcomeIsOnlySentWhenExplicitlyRequested() {
+    void anUnknownOutcomeCanBeReportedByHand() {
         CapturingClient client = new CapturingClient(
             stubResponse(200, verifyBodyWithAuditRow(AUDIT_ROW)),
             stubResponse(200, OUTCOME_RESPONSE.replace("\"executed\"", "\"unknown\"")));
