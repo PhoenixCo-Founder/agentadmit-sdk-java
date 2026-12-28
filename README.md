@@ -221,7 +221,7 @@ In-app AI goes through the Consent Ledger and is refused when that gives no clea
 What the gate does with an agent's call:
 
 - **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
-- **One verify call.** Since 2.1.0, an `AgentAdmitFilter` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or a scope this gate did not name, uses another `IntrospectionClient`, or sends a summary, a body digest or money, and in every dispatch other than `REQUEST` (a forward, an include, an error dispatch). Each successful verify counts toward the daily limit on calls the user set.
+- **One verify call.** Since 2.1.0, an `AgentAdmitFilter` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or a scope this gate did not name, uses another `IntrospectionClient`, or sends a summary, a body digest or money, and in every dispatch other than `REQUEST` (a forward, an include, an error dispatch), except the one that renders the result of an asynchronous handler (see [Outcome Reporting](#outcome-reporting)). Each successful verify counts toward the daily limit on calls the user set.
 - **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scopeGroup` set, since 2.1.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
 - **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
 - **Your own classifier.** `classifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 2.1.0 logged once as an error, without the value.
@@ -402,7 +402,8 @@ refuses itself. Filters that share a verify call (see
 [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report; a
 filter that verified for itself has a row and a report of its own. When a filter
 or a scope annotation behind the reporting filter refuses the call, the
-reporting filter's row is reported as `failed`. On a route where two filters
+reporting filter's row is reported by the status of that refusal: `failed` for a
+403, `unknown` for a 500 or 503. On a route where two filters
 verify for themselves, turn the option on at the last one only.
 
 The status is the one the response has when the filter's chain returns: what a
@@ -510,9 +511,21 @@ AgentAdmitFilter agentAdmitFilter(AgentAdmitConfig config,
                                   RequiredScopeResolver scopeResolver) {
     return new AgentAdmitFilter(config, introspectionClient, scopeResolver,
         AgentAdmitFilter.Options.withActionSummary((request, body) ->
-            "Pay " + trainerOf(body) + " $" + amountOf(body)));
+                "Pay " + trainerOf(body) + " $" + amountOf(body))
+            // Every confirm-each-time scope this filter is there for.
+            .forScopes(Set.of("write:payments")));
 }
+
+@PostMapping("/api/payments")
+@RequireScope("write:payments")
+public Payment pay(@RequestBody PaymentRequest request) { ... }
 ```
+
+Name the scopes with `forScopes` (2.1.0). The hosted service asks for a
+confirmation only when the verify call declares the scope. If the filter could
+not resolve the scope before dispatch and the call still reaches the handler,
+`@RequireScope` then answers 500 and the handler does not run. Without
+`forScopes` such a call would run on the standing grant alone.
 
 `AgentAdmitFilter` does not read the data owner's consent. The two filters
 verify such a call separately, and each successful verify counts toward the
@@ -752,6 +765,9 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   reader only, so a form or multipart route under such a filter can lose its
   `getParameter` and `getParts` values. Use `forScopes` when the filter sits
   in front of form or multipart routes.
+In these notes "verify" is this filter's own verify call. The consent gate in
+front has verified the token once before it, without the scope.
+
 - Each value is a string in one accepted form, and the SDK sends it exactly
   as you give it: nothing is trimmed, re-cased, rounded or converted. The
   currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
@@ -769,9 +785,9 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   `server_error` naming the field: it is your app's value, not the agent's
   token. This filter runs before your controller's validation. To answer your own
   400 for a badly written amount, check it in a filter between the consent
-  filter and this one that reads at most your limit, checks a copy, and passes
-  on an `HttpServletRequestWrapper` whose `getInputStream()` and `getReader()`
-  give exactly the bytes it read.
+  filter and this one that refuses a body over your limit, checks a copy, and
+  passes on an `HttpServletRequestWrapper` whose `getInputStream()` and `getReader()`
+  give exactly the whole body it read.
 - Return `null` for an action without money. An exception from your provider,
   including the `IllegalArgumentException` that `ActionMoney` throws for a
   `null` or empty amount or currency or a string holding a lone surrogate, or

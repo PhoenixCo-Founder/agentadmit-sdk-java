@@ -683,10 +683,23 @@ class ActionMoneyTest {
     /** Runs the filter with forScopes and the given resolver, then the aspect on the payment handler. */
     private static Object filterThenPaymentHandler(RequiredScopeResolver resolver, MockHttpServletResponse resp,
                                                    AgentAdmitFilter.Options options) throws Throwable {
-        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        return filterThenPaymentHandler(resolver, resp, options, false);
+    }
+
+    private static Object filterThenPaymentHandler(RequiredScopeResolver resolver, MockHttpServletResponse resp,
+                                                   AgentAdmitFilter.Options options, boolean consentInFront) throws Throwable {
+        Capturing client = new Capturing(stub(200, consentInFront
+            ? ACTIVE_BODY.replaceFirst("\\{", "{\"consent\":{\"caller_class\":\"external_agent\",\"granted\":true,\"source\":\"user\"},")
+            : ACTIVE_BODY));
         MockFilterChain chain = new MockFilterChain();
-        new AgentAdmitFilter(config(), client, resolver, options)
-            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        AgentAdmitFilter filter = new AgentAdmitFilter(config(), client, resolver, options);
+        if (consentInFront) {
+            new CallerConsentFilter(config(), client, new ConsentClient(config()),
+                new CallerConsentFilter.Options(null, null, null, null, false))
+                .doFilter(post("{}"), new MockHttpServletResponse(), (req, res) -> filter.doFilter(req, res, chain));
+        } else {
+            filter.doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        }
         assertNotNull(chain.getRequest(), "the filter passes the call on");
         org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
             new org.springframework.web.context.request.ServletRequestAttributes(
@@ -711,6 +724,11 @@ class ActionMoneyTest {
             assertNull(result, "the payment handler does not run");
             assertEquals(500, resp.getStatus());
             assertEquals("server_error", json(resp).get("error"));
+            // The README's summary-only filter, behind an unscoped consent filter.
+            MockHttpServletResponse summary = new MockHttpServletResponse();
+            assertNull(filterThenPaymentHandler(failed, summary,
+                AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay").forScopes(java.util.Set.of("write:payments")), true));
+            assertEquals(500, summary.getStatus());
         }
         // Resolved to the payment scope: the handler runs.
         MockHttpServletResponse ok = new MockHttpServletResponse();
