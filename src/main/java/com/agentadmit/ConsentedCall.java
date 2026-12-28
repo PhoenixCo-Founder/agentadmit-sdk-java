@@ -29,6 +29,12 @@ final class ConsentedCall {
     /** Request attribute holding the call; removed with every other verification attribute. */
     static final String ATTRIBUTE = "agentadmit.consentedCall";
 
+    /**
+     * Request attribute holding the call for {@link #inFrontOf}: it stays when
+     * a filter behind verified another address, where {@link #ATTRIBUTE} goes.
+     */
+    static final String FRONT_ATTRIBUTE = "agentadmit.consentGateInFront";
+
     private final IntrospectionClient client;
     private final Object verifiedCall;
     private final String attestationId;
@@ -59,8 +65,34 @@ final class ConsentedCall {
             Object value = request.getAttribute(name);
             if (value != null) attributes.put(name, copyOf(value));
         }
-        attributes.put(ATTRIBUTE, this);
-        request.setAttribute(ATTRIBUTE, this);
+        for (String name : List.of(ATTRIBUTE, FRONT_ATTRIBUTE)) {
+            attributes.put(name, this);
+            request.setAttribute(name, this);
+        }
+    }
+
+    /**
+     * The live call a consent filter in front let through for this token, or
+     * {@code null}. It answers nothing: it only makes the verify call of the
+     * filter that asks stricter, so the address does not matter.
+     */
+    static ConsentedCall inFrontOf(HttpServletRequest request, String token) {
+        return request.getAttribute(FRONT_ATTRIBUTE) instanceof ConsentedCall call
+            && !call.ended
+            && AgentAdmitFilter.isSameToken(call.verifiedCall, token)
+            ? call : null;
+    }
+
+    /** The data owner of this call, as the hosted service named them. */
+    Object owner() {
+        return attributes.get("agentadmit.userId");
+    }
+
+    /** Write the class and the verdict the consent filter went by, which may be a scope group's. */
+    void publishDecision(HttpServletRequest request) {
+        for (String name : List.of("agentadmit.callerClass", "agentadmit.consent")) {
+            request.setAttribute(name, copyOf(attributes.get(name)));
+        }
     }
 
     /**

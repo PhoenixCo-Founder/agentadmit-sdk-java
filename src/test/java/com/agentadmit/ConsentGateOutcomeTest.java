@@ -48,6 +48,8 @@ class ConsentGateOutcomeTest {
     private static class Hosted {
         String inline = GRANTED;
         String user = "u1";
+        String scopes = "\"" + SCOPE + "\",\"other:x\"";
+        Runnable afterFirst = () -> { };
         String group = GRANTED;
         int groupStatus = 200;
         int outcomeStatus = 201;
@@ -82,8 +84,9 @@ class ConsentGateOutcomeTest {
         Verifier(Hosted hosted) { super(config()); this.hosted = hosted; }
         @Override HttpResponse<String> sendIntrospectionRequest(String token, VerifyTelemetry telemetry) {
             hosted.verifies.add(telemetry);
-            return stub(200, "{\"active\":true,\"user_id\":\"" + hosted.user + "\",\"connection_id\":\"c1\",\"scopes\":[\""
-                + SCOPE + "\",\"other:x\"],\"audit_row_id\":\"row-" + hosted.verifies.size() + "\""
+            if (hosted.verifies.size() == 2) hosted.afterFirst.run();
+            return stub(200, "{\"active\":true,\"user_id\":\"" + hosted.user + "\",\"connection_id\":\"c1\",\"scopes\":["
+                + hosted.scopes + "],\"audit_row_id\":\"row-" + hosted.verifies.size() + "\""
                 + (hosted.inline == null ? "" : ",\"consent\":" + hosted.inline) + "}");
         }
         @Override HttpResponse<String> sendOutcomeRequest(String row, Outcome outcome, StatusClass statusClass) {
@@ -290,6 +293,96 @@ class ConsentGateOutcomeTest {
         run(answer(200), consent(), scope("other:x", AgentAdmitFilter.Options.withOutcomeReporting()));
         assertEquals(List.of(SCOPE, "other:x"), hosted.verifies.stream().map(VerifyTelemetry::scopeUsed).toList());
         assertEquals(List.of("row-2 executed 2xx", "row-1 executed 2xx"), hosted.outcomes);
+    }
+
+    /** What a scope filter's own answer says, and how the call ends before any word about scopes. */
+    @ParameterizedTest
+    @CsvSource({"u2,true,true,401,invalid_token", "u2,true,false,401,invalid_token",
+        "u1,false,true,403,consent_not_granted", "u1,false,false,403,consent_not_granted"})
+    void aFilterBehindTheConsentFilterEndsTheCall(String user, boolean granted, boolean holdsScope,
+                                                  int status, String error) throws Exception {
+        for (DispatcherType kind : List.of(DispatcherType.REQUEST, DispatcherType.FORWARD)) {
+            hosted.verifies.clear();
+            hosted.user = "u1";
+            hosted.inline = GRANTED;
+            hosted.scopes = "\"" + SCOPE + "\"";
+            hosted.afterFirst = () -> {
+                hosted.user = user;
+                hosted.inline = granted ? GRANTED : DENIED;
+                if (!holdsScope) hosted.scopes = "";
+            };
+            MockHttpServletRequest request = call();
+            MockHttpServletResponse said = new MockHttpServletResponse();
+            AgentAdmitFilter behind = scope("other:x", AgentAdmitFilter.Options.withOutcomeReporting());
+            chain((req, res) -> {
+                request.setDispatcherType(kind);
+                if (kind == DispatcherType.FORWARD) request.setRequestURI("/other");
+                behind.doFilter(req, res, (q, r) -> fail("the refused call reached the app"));
+                assertNull(req.getAttribute("agentadmit.authType"));
+                assertNull(req.getAttribute("agentadmit.scopes"));
+            }, consent(options(null, "g"))).doFilter(request, said);
+            assertEquals(status, said.getStatus());
+            assertTrue(said.getContentAsString().contains("\"" + error + "\""), said.getContentAsString());
+            assertFalse(said.getContentAsString().contains("scope"), said.getContentAsString());
+            assertEquals(List.of(true, true), hosted.verifies.stream().map(VerifyTelemetry::consentFirst).toList());
+            assertEquals(List.of(), hosted.outcomes);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {GRANTED, ""})
+    void aFilterBehindKeepsTheClassAndTheGroupsVerdict(String later) throws Exception {
+        hosted.group = "{\"granted\":true,\"source\":\"scope_setting\"}";
+        hosted.afterFirst = () -> hosted.inline = later.isEmpty() ? null : later;
+        Filter meddler = (req, res, next) -> {
+            ((Map<?, ?>) req.getAttribute("agentadmit.consent")).clear();
+            req.setAttribute("agentadmit.callerClass", "human_session");
+            next.doFilter(req, res);
+        };
+        run((req, res) -> {
+            assertEquals("external_agent", req.getAttribute("agentadmit.callerClass"));
+            assertEquals("scope_setting", ((Map<?, ?>) req.getAttribute("agentadmit.consent")).get("source"));
+            assertEquals("row-3", req.getAttribute("agentadmit.auditRowId"));
+        }, consent(options(null, "g")), meddler, scope(), meddler, scope("other:x", null));
+        assertEquals(List.of(true, true, true), hosted.verifies.stream().map(VerifyTelemetry::consentFirst).toList());
+    }
+
+    /** A forward is another call: held to the consent, also by the second filter there, but it reads no verdict of the first. */
+    @Test
+    void everyFilterOfAForwardIsHeldToTheConsent() throws Exception {
+        MockHttpServletRequest request = call();
+        chain((req, res) -> {
+            request.setDispatcherType(DispatcherType.FORWARD);
+            request.setRequestURI("/other");
+            chain((q, r) -> assertNull(q.getAttribute("agentadmit.consent")), scope(), scope("other:x", null)).doFilter(req, res);
+        }, quietConsent()).doFilter(request, response);
+        assertEquals(List.of(true, true, true), hosted.verifies.stream().map(VerifyTelemetry::consentFirst).toList());
+    }
+
+    @Test
+    void nothingChangesForAnotherTokenOrAfterTheCall() throws Exception {
+        hosted.afterFirst = () -> { hosted.inline = DENIED; hosted.user = "u2"; };
+        MockHttpServletRequest request = call();
+        boolean[] ran = new boolean[2];
+        chain((req, res) -> {
+            request.removeHeader("Authorization");
+            request.addHeader("Authorization", "Bearer ag_at_two");
+            scope().doFilter(req, res, (q, r) -> ran[0] = q.getAttribute("agentadmit.callerClass") == null);
+            request.removeHeader("Authorization");
+            request.addHeader("Authorization", "Bearer ag_at_one");
+        }, quietConsent()).doFilter(request, response);
+        MockHttpServletRequest after = call();
+        Object[] kept = new Object[1];
+        chain((req, res) -> kept[0] = req.getAttribute(ConsentedCall.FRONT_ATTRIBUTE), quietConsentGranting()).doFilter(after, response);
+        after.setAttribute(ConsentedCall.FRONT_ATTRIBUTE, kept[0]);
+        scope().doFilter(after, response, (q, r) -> ran[1] = true);
+        assertArrayEquals(new boolean[] {true, true}, ran);
+        assertEquals(List.of(true, false, true, false), hosted.verifies.stream().map(VerifyTelemetry::consentFirst).toList());
+    }
+
+    private CallerConsentFilter quietConsentGranting() {
+        hosted.inline = GRANTED;
+        return quietConsent();
     }
 
     @Test

@@ -231,6 +231,8 @@ public class CallerConsentFilter implements Filter {
         return classifyNonAgentCaller(request);
     }
 
+    static final String AGENTS_NOT_ENABLED_MESSAGE = "The data owner has not enabled external agent access.";
+
     /** The agent token of this dispatch, or {@code null} when its credential is not one. */
     private String agentTokenOf(HttpServletRequest request) {
         return AgentAdmitFilter.agentTokenOf(request, config);
@@ -338,8 +340,7 @@ public class CallerConsentFilter implements Filter {
                 }
             }
             if (!Boolean.TRUE.equals(consent.get("granted"))) {
-                writeError(httpResp, 403, "consent_not_granted",
-                    "The data owner has not enabled external agent access.");
+                writeError(httpResp, 403, "consent_not_granted", AGENTS_NOT_ENABLED_MESSAGE);
                 return;
             }
 

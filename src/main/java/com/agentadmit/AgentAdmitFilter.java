@@ -388,13 +388,13 @@ public class AgentAdmitFilter implements Filter {
      * back refused) reads the confirmation, audit row, agent, scope or
      * consent verdict of an earlier verification of the same request as
      * this one's. ({@code agentadmit.consent} and
-     * {@code agentadmit.callerClass} are written by
-     * {@link CallerConsentFilter} only; this filter removes them and writes
-     * neither. {@link CallerConsentFilter} publishes its own class AFTER it
+     * {@code agentadmit.callerClass} are {@link CallerConsentFilter}'s; this
+     * filter removes them and writes them back only behind that filter, for
+     * the same call. {@link CallerConsentFilter} publishes its own class AFTER it
      * has cleared.)
      */
     static final String[] VERIFICATION_ATTRIBUTES = {
-        VERIFIED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE,
+        VERIFIED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE, ConsentedCall.FRONT_ATTRIBUTE,
         "agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
         "agentadmit.connectionId", "agentadmit.agentLabel", "agentadmit.presence",
         "agentadmit.actionConfirmation", "agentadmit.auditRowId",
@@ -565,7 +565,12 @@ public class AgentAdmitFilter implements Filter {
      * client, token, method, address and confirmation header, the same scope or none, and no
      * summary, digest or money of this filter's own. The attributes the
      * consent filter wrote are then what the handler reads. In every other
-     * dispatch each filter verifies for itself. The dispatch that renders the
+     * dispatch each filter verifies for itself. While the consent filter's
+     * chain runs, a verify call of this filter's own for the same token asks
+     * for consent before the scope too: an answer that refuses consent ends
+     * the call with 403 {@code consent_not_granted}, one that names another
+     * user with 401. For the same call the handler keeps reading the caller
+     * class and the verdict the consent filter went by. The dispatch that renders the
      * asynchronous result of a call both filters accepted, on one verify call
      * or on two, is verified by neither.
      *
@@ -590,6 +595,8 @@ public class AgentAdmitFilter implements Filter {
         AsyncTrackingHttpServletRequest tracking = null;
         // 2.1.0: the call of the consent filter in front, when this pass goes by it.
         ConsentedCall consented = null;
+        // 2.1.0: the consent filter in front, for a verify call of this pass's own.
+        ConsentedCall front = null;
 
         String token = agentTokenOf(httpReq, config);
         if (token != null) {
@@ -632,6 +639,7 @@ public class AgentAdmitFilter implements Filter {
             // looked up before the removal and put back below, when this pass
             // would ask the hosted service nothing new.
             consented = ConsentedCall.of(httpReq, introspectionClient, token);
+            front = ConsentedCall.inFrontOf(httpReq, token);
             clearVerificationAttributes(httpReq);
             // The call as the container handed it over (the wrapper below
             // changes none of these values).
@@ -747,8 +755,23 @@ public class AgentAdmitFilter implements Filter {
                         VerifyTelemetry.requestDigestFor(body),
                         bodyRoute ? describeAction(httpReq, body) : null,
                         money);
+                if (front != null) telemetry = telemetry.withConsentFirst();
                 IntrospectionClient.IntrospectionResult result =
                     introspectionClient.verify(token, telemetry);
+                if (front != null) {
+                    if (!java.util.Objects.equals(front.owner(), result.userId())) {
+                        writeError((HttpServletResponse) response, 401, "invalid_token",
+                            "Two verify answers for this call name different users");
+                        return;
+                    }
+                    if (result.consent() != null && Boolean.FALSE.equals(result.consent().get("granted"))) {
+                        writeError((HttpServletResponse) response, 403, "consent_not_granted",
+                            CallerConsentFilter.AGENTS_NOT_ENABLED_MESSAGE);
+                        return;
+                    }
+                    httpReq.setAttribute(ConsentedCall.FRONT_ATTRIBUTE, front);
+                }
+                if (consented != null) consented.publishDecision(httpReq);
 
                 httpReq.setAttribute("agentadmit.authType", "agent");
                 // Written (or removed) on EVERY verify, so a second pass of the
@@ -932,6 +955,12 @@ public class AgentAdmitFilter implements Filter {
     static boolean isSameCall(Object verifiedCall, HttpServletRequest request, String token) {
         return verifiedCall instanceof VerifiedCall accepted
             && accepted.equals(verifiedCallOf(accepted.filter(), request, token));
+    }
+
+    /** True when {@code verifiedCall} is a record of a call with this token. */
+    static boolean isSameToken(Object verifiedCall, String token) {
+        return verifiedCall instanceof VerifiedCall accepted && accepted.tokenDigest().equals(
+            VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 
     /**

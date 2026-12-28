@@ -137,6 +137,12 @@ public record VerifyTelemetry(
         this(scopeUsed, endpoint, method, consentFirst, null, null, null);
     }
 
+    /** The same call, asking for consent before the scope (2.1.0). */
+    VerifyTelemetry withConsentFirst() {
+        return new VerifyTelemetry(scopeUsed, endpoint, method, true,
+            actionAttestationId, requestDigest, actionSummary, actionMoney);
+    }
+
     /** Backward-compatible constructor for ordinary (non-consent-gated) verification.
      *
      * @param scopeUsed the single scope being enforced for this call, or {@code null}
