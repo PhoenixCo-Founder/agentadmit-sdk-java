@@ -2,6 +2,21 @@
 
 ## Unreleased (2.1.0)
 
+Consent gate and outcome reports:
+
+- **Automatic outcome reports: a response status of 500 to 599 is reported as `unknown`** (before: `failed`); 400 to 499 stays `failed`. A server error does not say whether the change was stored. Rows written from this version on differ from earlier ones. `Outcome.fromStatusCode(int)` is public.
+- `CallerConsentFilter.Options.withOutcomeReporting()`: the consent gate can report the outcome of a permitted agent call, off by default. A call that both filters accepted has one report.
+- An `AgentAdmitFilter` behind a `CallerConsentFilter` uses its verify answer in a `REQUEST` dispatch when it would ask the same; before, the call was verified and counted twice. The consent filter has to run in front: the README's Quick Start shows the order.
+- **A `scopeGroup` on `CallerConsentFilter` is asked for in the Consent Ledger** after a verify answer that permits external agents as a whole (one more hosted call, counted like any consent check). Before, a group the user had switched off could be served.
+- A failed outcome report is logged as a warning (before: debug).
+- `ConsentClient.checkConsent` refuses an answer without a true or false `granted`, and any status outside 2xx.
+- An agent token after more than one space is an agent's call in both filters; before, it was treated as a person's.
+- `classifyNonAgent` returning an unknown value is still treated as a person, now with one error line that does not print the value.
+- The action summary is never cut inside a character.
+- README: the first example uses the consent gate.
+
+Confirm each time, and the rest:
+
 - Confirm each time: amount, currency and payee. `AgentAdmitFilter.Options.withActionMoney(ActionMoney.Provider)` sends `action_amount`, `action_currency` and `action_payee` on the verify call exactly as given; a provider that throws fails the call with HTTP 500 `server_error` before verify; the hosted 400 with `invalid_fields` naming action fields is `AgentAdmitException.ActionFieldsRejectedError` (filter: 500 `server_error`, was 502 `introspection_failed`); money on a route whose scope cannot be resolved fails the call with 500 before verify; `ActionConfirmation` and `ActionDecline` carry `amount`, `currency`, `payee` when the hosted block has them as strings.
 - On a filter with an action summary or an action money option, the request body is bounded before it is buffered (`Options.withMaxBodyBytes`, default 10 MiB): a larger body is HTTP 413 `request_too_large`; a body that cannot be read in full is HTTP 400 `invalid_request` (summary only) or HTTP 500 (money), never passed on in part. This applies to summary-only filters too.
 - `AgentAdmitFilter.Options.forScopes(Set<String>)`: the summary and money options apply only on routes whose scope (resolved through the `RequiredScopeResolver`, the Spring MVC handler mapping) is in the set, decided before the body is read; every other route keeps its body, form parameters and multipart parts and is verified as with `defaults()`. Needs a resolver (the constructor throws without one); an empty set is refused. Without it the options apply on every request with an AgentAdmit token, as before. If the lookup before dispatch fails and the call still reaches a handler whose `@RequireScope` is in the set, the scope aspect answers HTTP 500 `server_error` and the handler does not run (`DECLARED_SCOPE_ATTRIBUTE`, `ACTION_BODY_SCOPES_ATTRIBUTE`). The same check runs on every call whose verify carried an amount, with or without `forScopes` (`ACTION_MONEY_SENT_ATTRIBUTE`); the attributes are written or removed on every verify, and so are `agentadmit.actionConfirmation`, `agentadmit.auditRowId`, `agentadmit.designatedAgent` and `agentadmit.agentReported` (a forward through the filter never keeps an earlier pass's values); automatic outcome reporting reports only against the row of its own pass. A `forScopes` scope longer than 120 characters is refused.

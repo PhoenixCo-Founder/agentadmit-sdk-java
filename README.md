@@ -42,7 +42,7 @@ agentadmit:
   verify-url: https://api.agentadmit.com/api/v1/verify
 ```
 
-Both `verify-url` and `api-url` must be HTTPS. Plain HTTP is only permitted on loopback addresses (`localhost`, `127.0.0.1`, `[::1]`) for local development -- any other non-HTTPS URL causes a configuration exception at startup.
+If you set `verify-url` or `api-url`, give the final address: the SDK follows no redirect. Both must be HTTPS. Plain HTTP is only permitted on loopback addresses (`localhost`, `127.0.0.1`, `[::1]`) for local development -- any other non-HTTPS URL causes a configuration exception at startup.
 
 On startup you will see one INFO log line confirming enforcement is active:
 
@@ -50,16 +50,77 @@ On startup you will see one INFO log line confirming enforcement is active:
 AgentAdmit scope enforcement is active (filter + aspect registered).
 ```
 
-Add scope enforcement to any endpoint:
+Put the consent gate in front of every path an agent may call, and name each handler's scope:
 
 ```java
-@GetMapping("/api/orders")
-@RequireScope("read:orders")
-public List<Order> getOrders(@AuthenticationPrincipal UserDetails user) {
-    // Your existing logic -- unchanged
-    return orderService.getOrdersForUser(user.getId());
+// OrdersConsentConfig.java
+// Agents: the data owner's consent for external agents, then the scope.
+// People: passed through, so your own sign-in check decides.
+@Configuration
+public class OrdersConsentConfig {
+
+  @Bean
+  public FilterRegistrationBean<Filter> ordersConsent(
+      AgentAdmitConfig config, IntrospectionClient introspection) {
+    var consent = new ConsentClient(config);
+    var read = new CallerConsentFilter(config, introspection, consent,
+        new CallerConsentFilter.Options(null, null, "read:orders", null, false));
+    // A route that changes something: also report how an agent's call ended.
+    var create = new CallerConsentFilter(config, introspection, consent,
+        new CallerConsentFilter.Options(null, null, "create:orders", null, false)
+            .withOutcomeReporting());
+
+    // A filter sees every method on its path: give each method its own gate.
+    Filter byMethod = (req, res, chain) -> {
+      switch (((HttpServletRequest) req).getMethod()) {
+        case "GET", "HEAD" -> read.doFilter(req, res, chain);
+        case "POST" -> create.doFilter(req, res, chain);
+        case "OPTIONS" -> chain.doFilter(req, res);
+        default -> ((HttpServletResponse) res).sendError(405);
+      }
+    };
+    var registration = new FilterRegistrationBean<Filter>(byMethod);
+    registration.addUrlPatterns("/api/orders"); // every path these scopes guard
+    // After your own sign-in filter, in front of the SDK's AgentAdmitFilter.
+    registration.setOrder(Ordered.LOWEST_PRECEDENCE - 10);
+    return registration;
+  }
+}
+
+// OrderController.java
+@RestController
+@RequestMapping("/api/orders")
+public class OrderController {
+
+  @GetMapping
+  @RequireScopeIfAgent("read:orders")
+  public List<Order> list(HttpServletRequest req) {
+    return orderService.forUser(ownerId(req));
+  }
+
+  @PostMapping
+  @RequireScopeIfAgent("create:orders")
+  @ResponseStatus(HttpStatus.CREATED)
+  public Order create(HttpServletRequest req, @RequestBody OrderRequest order) {
+    return orderService.create(ownerId(req), order);
+  }
+
+  // Whose records: the user in the agent's token, or your own signed-in user.
+  private String ownerId(HttpServletRequest req) {
+    String userId = "agent".equals(req.getAttribute("agentadmit.authType"))
+        ? (String) req.getAttribute("agentadmit.userId")
+        : signedInUserId(req); // null if not signed in
+    if (userId == null) {
+      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+    }
+    return userId;
+  }
 }
 ```
+
+- `CallerConsentFilter` is the gate for a path an agent may call. `@RequireScope` and `@RequireScopeIfAgent` check the scope only: they do not read whether the data owner allows external agents, so do not use one of them alone on an endpoint that serves a user's data. The gate does not sign people in; your handler does.
+- **Order.** Spring Boot registers the SDK's `AgentAdmitFilter` by itself, without an order of its own, so it runs last. The gate has to run in front of it: `setOrder` above does that, and still leaves the gate behind Spring Security's filter chain. Since 2.1.0 the two share one verify call when they name the same scope. The other way round, or in 2.0.0, each call is verified and counted twice.
+- `withOutcomeReporting()` on the gate is new in 2.1.0 (see [Outcome Reporting](#outcome-reporting)).
 
 Your app now supports AI agent connections with:
 - Scoped access control (you define the scopes)
@@ -99,7 +160,7 @@ Apps with their own `spring-boot-starter-web` and AOP/AspectJ starter on Boot 3.
 4. Agent exchanges the token for scoped API access
 5. User revokes anytime
 
-The token goes to the human, not the agent. No automated delivery = no prompt injection surface.
+The token is shown to the user, who gives it to the agent. It does not travel through an automated channel such as a redirect or a webhook, where an injected prompt could intercept it.
 
 ## Important
 
@@ -124,14 +185,14 @@ if (!result.consentGranted()) {
 }
 ```
 
-`consentGranted()` fails closed: an absent or malformed verdict is never a grant. The hosted service deliberately omits the consent block when its consent-store read fails (degraded mode), so when `result.consent()` is null, resolve the verdict through `ConsentClient.checkConsent(owner, ConsentClient.CALLER_CLASS_EXTERNAL_AGENT, scopeGroup)` before serving the request — `CallerConsentFilter` does this automatically.
+`consentGranted()` is false for an absent or malformed verdict too. The hosted service leaves the consent block out when it could not read the consent state, so when `result.consent()` is null, ask `ConsentClient.checkConsent(owner, ConsentClient.CALLER_CLASS_EXTERNAL_AGENT, scopeGroup)` before serving the request. `CallerConsentFilter` does this by itself.
 
 **Human sessions and in-app AI** never hold AgentAdmit tokens, so ask directly:
 
 ```java
 ConsentClient consent = new ConsentClient(config);
 Map<String, Object> verdict = consent.checkConsent("user_8842", ConsentClient.CALLER_CLASS_IN_APP_AI, null);
-if (Boolean.FALSE.equals(verdict.get("granted"))) {
+if (!Boolean.TRUE.equals(verdict.get("granted"))) {
     // do not run AI over this user's data
 }
 ```
@@ -155,7 +216,16 @@ CallerConsentFilter filter = new CallerConsentFilter(
 // standard agent attributes on the external-agent path.
 ```
 
-External agents are checked via hosted introspection — the consent verdict is evaluated BEFORE the scope check, so a denied class never learns scope state, and an absent or malformed verdict is resolved through the Consent Ledger (fail closed; absence is never a grant); in-app AI via the Consent Ledger (fail closed); the human path defers to your own permission model unless `gateHuman` is true. It is a consent gate, not an authenticator, so register it after your own authentication.
+In-app AI goes through the Consent Ledger and is refused when that gives no clear answer; the human path defers to your own permission model unless `gateHuman` is true. For an agent the data owner is the user in its token (`agentadmit.userId`), not the id in the address: check in your handler that the two agree. It is a consent gate, not an authenticator, so register it after your own authentication.
+
+What the gate does with an agent's call:
+
+- **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
+- **One verify call.** Since 2.1.0, an `AgentAdmitFilter` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, uses another `IntrospectionClient`, or sends a summary, a body digest or money, and in every dispatch other than `REQUEST` (a forward, an include, an error dispatch). Each successful verify counts toward the daily limit on calls the user set.
+- **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scopeGroup` set, since 2.1.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
+- **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
+- **Your own classifier.** `classifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 2.1.0 logged once as an error, without the value.
+- **A confirm-each-time route with a summary or money.** Give the scope to one filter only: leave `requiredScope` out of the consent filter there and let the `AgentAdmitFilter` with the summary declare it. The consent filter sends no summary, digest or money, so a confirmation asked for by its own scoped verify would not cover them.
 
 ## Presence Verification (WebAuthn Step-Up)
 
@@ -301,53 +371,73 @@ The hosted service also refuses calls it cannot honor even when the token itself
 
 ## Outcome Reporting
 
-Successful verify responses can include `audit_row_id`, exposed as
-`IntrospectionResult.auditRowId()` and the `agentadmit.auditRowId` request
-attribute. Use it to append what your app observed after the handler runs:
+Report the calls that change something: a payment, a write, a delete. A read needs no report. The report says what your app says happened; it is not proof that the action happened.
+
+- `executed`: the change is stored.
+- `failed`: the change did not happen.
+- `unknown`: your app cannot tell, for example because a service you called did not answer in time.
+
+**Let the SDK report.** Off unless you ask for it, per filter:
 
 ```java
-IntrospectionClient.IntrospectionResult result = introspectionClient.verify(token);
-
-int status = callDownstream();
-IntrospectionClient.Outcome outcome = status < 400
-    ? IntrospectionClient.Outcome.EXECUTED
-    : IntrospectionClient.Outcome.FAILED;
-
-introspectionClient.reportOutcome(
-    result.auditRowId(),
-    outcome,
-    IntrospectionClient.StatusClass.fromStatusCode(status));
+new CallerConsentFilter.Options(null, null, "create:orders", null, false)
+    .withOutcomeReporting();
 ```
 
-`reportOutcome` posts `POST {apiURL}/api/v1/audit/{row}/outcome` with
-`outcome` (`executed`, `failed`, or explicit `unknown`) and optional
-`status_class` (`1xx` through `5xx`). The report appends a new audit row; it
-does not mutate the original verify row and it records what your app reported,
-not an independent proof of execution.
+The option is on `CallerConsentFilter` since 2.1.0, and on `AgentAdmitFilter`
+as `AgentAdmitFilter.Options.withOutcomeReporting()` (with a summary:
+`Options.withActionSummaryAndOutcomeReporting(...)`). On `AgentAdmitFilter` it
+covers every route behind the filter, reads included. The report goes out after
+the chain has returned and never changes the response. By the HTTP status:
+below 400 is `executed`, 400 to 499 is `failed`, and since 2.1.0 500 to 599 is
+`unknown`, because a server error does not say whether the change was stored
+(before, it was `failed`, so rows written from 2.1.0 on differ). Nothing is
+reported for a person, for in-app AI, for a call a gate refused, or when the
+handler threw through the filter. A call that both filters accepted has one
+report. A failed report is a warning in the log (before 2.1.0 a debug line).
 
-For filter-managed routes, opt in to automatic post-handler reporting:
+The status is the one the response has when the filter's chain returns: what a
+filter in front makes of the response afterwards is not seen.
+
+An asynchronous handler has no final status at that moment (it called
+`startAsync`, or it returned a `DeferredResult` or a `Callable`). Since 2.1.0
+nothing is reported for such a call: report it by hand once your result is
+known.
+
+**Report by hand** with the audit row id of the verified call,
+`IntrospectionResult.auditRowId()` or the `agentadmit.auditRowId` request
+attribute:
 
 ```java
-new AgentAdmitFilter(
-    config,
-    introspectionClient,
-    scopeResolver,
-    AgentAdmitFilter.Options.withOutcomeReporting());
+/** A failed report must not change the answer your app gives. */
+void report(String auditRowId, IntrospectionClient.Outcome outcome,
+            IntrospectionClient.StatusClass statusClass) {
+    if (auditRowId == null) {
+        return;
+    }
+    try {
+        introspectionClient.reportOutcome(auditRowId, outcome, statusClass);
+    } catch (AgentAdmitException e) {
+        log.warn("Outcome report failed", e);
+    }
+}
+
+// In your job, when it ends:
+report(job.auditRowId(), IntrospectionClient.Outcome.EXECUTED,
+    IntrospectionClient.StatusClass.fromStatusCode(200));
 ```
 
-After `chain.doFilter` returns normally, the filter maps response status
-classes below 400 to `executed` and 400 or above to `failed`, then reports the
-observed class. It never reports `unknown` automatically, never reports when
-the handler aborts or no status class is observable, and outcome-reporting
-errors are logged without replacing your app's response. When the handler
-started asynchronous processing (it called `startAsync` during this pass, the
-request reports `isAsyncStarted()` when the chain returns, or a Spring MVC
-result is waiting for its dispatch, as with a `DeferredResult` or a
-`Callable`), the status is
-not final yet, and since 2.1.0 the filter reports nothing for that call:
-report it yourself with `reportOutcome` and the `agentadmit.auditRowId`
-request attribute once your result is known. For confirm-each-time routes,
-use `Options.withActionSummaryAndOutcomeReporting(...)`.
+The outcome is `EXECUTED`, `FAILED` or `UNKNOWN`; the status class is optional.
+`Outcome.fromStatusCode(int)` (2.1.0) gives the outcome the option would
+report for a status.
+
+Report by hand, and leave the option off, in these cases:
+
+- **Queued and slow work.** If the route only accepts the job, answer the agent "accepted" and keep the audit row id with the job. Report when the job ends. Never report `executed` for work that is only queued: the first report stands, and a different one for the same call is refused with 409.
+- **A route that can fail after its write is stored.** The option can only say `unknown` for a server error. Your app may know that the change is stored: then report `executed` yourself.
+- **A gate of your own.** If your code calls `IntrospectionClient.verify` itself, report with `result.auditRowId()`.
+
+`reportOutcome` throws an `AgentAdmitException` when the report fails, so catch it as above: an uncaught one would turn a stored change into an error answer. A report also fails when the hosted service answers with a success status but does not name the stored row: the report may have been stored then. Sending the same outcome and status class again is safe, because it returns the row that is already there. The SDK sends a report once and does not retry it.
 
 Dispatcher types: Spring Boot registers a filter bean for `REQUEST`
 dispatches only, so the filter runs once per request. If you register it for
@@ -478,8 +568,8 @@ Notes:
 
 ### Confirm each time: amount, currency and payee
 
-When a confirm-each-time call moves money, give the filter the amount, its
-currency and the payee with `withActionMoney`, next to the action summary. The
+Since 2.1.0. When a confirm-each-time call moves money, give the filter the
+amount, its currency and the payee with `withActionMoney`, next to the action summary. The
 SDK sends them as `action_amount`, `action_currency` and `action_payee` on the
 verify call. The hosted page shows them in a block of their own above your
 summary, under the caption "Amount and payee as reported by {your app}.", and
@@ -641,13 +731,18 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
   Pass `null` as the payee when there is none. The App Owner Guide ("Amount,
   currency and payee") has the full rules.
-- A value in another form is refused by the hosted service with HTTP 400
-  `invalid_fields`. `IntrospectionClient.verify` throws
+- A value in another form is refused by the hosted service with HTTP 400,
+  `error` `invalid_request` and a non-empty `invalid_fields` list, for example
+  `{"error": "invalid_request", "invalid_fields": ["action_amount"], "error_description": "..."}`.
+  `IntrospectionClient.verify` throws
   `AgentAdmitException.ActionFieldsRejectedError` (`getInvalidFields()`,
   `getDescription()`; it is an `AgentAdmitException`, so existing catch blocks
   still catch it), and the filter answers the agent with HTTP 500
   `server_error` naming the field: it is your app's value, not the agent's
-  token.
+  token. When the values come from the agent's request, check them in a filter in
+  front of this one and answer your own 400 there: this filter runs before your
+  controller's validation, so a badly written amount would otherwise end as that
+  500.
 - Return `null` for an action without money. An exception from your provider,
   including the `IllegalArgumentException` that `ActionMoney` throws for a
   `null` or empty amount or currency or a string holding a lone surrogate, or
@@ -675,10 +770,11 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   the body before the agent's token is checked (its digest goes on the verify
   call), so on a request that carries an AgentAdmit token it accepts a body of
   at most `maxBodyBytes` (default `DEFAULT_MAX_ACTION_BODY_BYTES`, 10 MiB, the
-  same limit as the Go SDK; it reads one byte more to tell a longer body). A
-  request without an AgentAdmit token passes through unread and unlimited, as
-  before. A larger body, or a `Content-Length` that declares one, is refused
-  before it is buffered: the filter answers HTTP 413 `request_too_large`, no
+  same limit as the Go SDK). A declared `Content-Length` over the limit is
+  refused unread; a body of unknown length is read up to the limit plus one
+  byte. With `forScopes` this applies on the routes in the set only: on the
+  others the body is not read. A request without an AgentAdmit token passes through unread and unlimited, as
+  before. For a larger body the filter answers HTTP 413 `request_too_large`, no
   callback is called and your controller does not run. This limit is new in
   2.1.0 and applies to summary-only filters too; use
   `.withMaxBodyBytes(bytes)` on a filter whose routes take larger bodies.
@@ -827,8 +923,8 @@ The AgentAdmit Java SDK runs server-side and does not interact with app stores o
 - Manages connection lifecycle (create, revoke) via the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not collect end-user PII (such as name, email, or device identifiers) on its own  --  each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a filter has an action summary or an action money option) and the values your app chooses to give it: the action summary text (trimmed and cut to 200 characters) and the action money amount, currency and payee (sent unchanged), both of which can name a person
-- Does not perform passive background telemetry or analytics  --  network calls occur only during active token validation
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own  --  each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (endpoint path, method, a digest of the body when a filter has an action summary or an action money option) and the values your app chooses to give it: the action summary text (trimmed and cut to at most 200 UTF-16 code units, the unit the hosted limit is counted in; many emoji count as two) and the action money amount, currency and payee (sent unchanged), both of which can name a person
+- Does not perform passive background telemetry or analytics  --  network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, or your own code calls one of the SDK's clients
 - Does not maintain its own persistent storage -- connection state and audit log are managed by the AgentAdmit hosted service
 
 ### What the AgentAdmit hosted service records
