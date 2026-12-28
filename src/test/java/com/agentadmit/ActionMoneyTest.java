@@ -694,7 +694,13 @@ class ActionMoneyTest {
         MockFilterChain chain = new MockFilterChain();
         AgentAdmitFilter filter = new AgentAdmitFilter(config(), client, resolver, options);
         if (consentInFront) {
-            new CallerConsentFilter(config(), client, new ConsentClient(config()),
+            ConsentClient noLedger = new ConsentClient(config()) {
+                @Override
+                public Map<String, Object> checkConsent(String appUserId, String callerClass, String scopeGroup) {
+                    throw new AssertionError("the verify answer carries the verdict");
+                }
+            };
+            new CallerConsentFilter(config(), client, noLedger,
                 new CallerConsentFilter.Options(null, null, null, null, false))
                 .doFilter(post("{}"), new MockHttpServletResponse(), (req, res) -> filter.doFilter(req, res, chain));
         } else {
