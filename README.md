@@ -746,7 +746,8 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   one the filter's constructor throws. An empty set is refused. If the lookup
   before dispatch fails and the request still reaches a handler whose
   `@RequireScope` is in the set, `@RequireScope` answers HTTP 500
-  `server_error` and the handler does not run. The same check runs, with or
+  `server_error` to a token that holds the scope (403 `insufficient_scope` to
+  one that does not) and the handler does not run. The same check runs, with or
   without `forScopes`, on every call whose verify carried an amount: the
   handler runs only when its `@RequireScope` is the scope that verify
   declared. A scope the resolver returns that is longer than 120 characters
