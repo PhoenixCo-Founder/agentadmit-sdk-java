@@ -30,8 +30,9 @@ final class ConsentedCall {
     static final String ATTRIBUTE = "agentadmit.consentedCall";
 
     /**
-     * Request attribute holding the call for {@link #inFrontOf}: it stays when
-     * a filter behind verified another address, where {@link #ATTRIBUTE} goes.
+     * Request attribute holding the call for {@link #inFrontOf}. It is no
+     * verification attribute: {@link CallerConsentFilter} sets it around its
+     * chain, and no pass behind that filter removes it, a refused one included.
      */
     static final String FRONT_ATTRIBUTE = "agentadmit.consentGateInFront";
 
@@ -65,10 +66,8 @@ final class ConsentedCall {
             Object value = request.getAttribute(name);
             if (value != null) attributes.put(name, copyOf(value));
         }
-        for (String name : List.of(ATTRIBUTE, FRONT_ATTRIBUTE)) {
-            attributes.put(name, this);
-            request.setAttribute(name, this);
-        }
+        attributes.put(ATTRIBUTE, this);
+        request.setAttribute(ATTRIBUTE, this);
     }
 
     /**

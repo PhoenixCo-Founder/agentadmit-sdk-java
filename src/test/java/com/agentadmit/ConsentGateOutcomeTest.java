@@ -305,7 +305,7 @@ class ConsentGateOutcomeTest {
             hosted.verifies.clear();
             hosted.user = "u1";
             hosted.inline = GRANTED;
-            hosted.scopes = "\"" + SCOPE + "\"";
+            hosted.scopes = "\"" + SCOPE + "\",\"other:x\"";
             hosted.afterFirst = () -> {
                 hosted.user = user;
                 hosted.inline = granted ? GRANTED : DENIED;
@@ -357,6 +357,34 @@ class ConsentGateOutcomeTest {
             chain((q, r) -> assertNull(q.getAttribute("agentadmit.consent")), scope(), scope("other:x", null)).doFilter(req, res);
         }, quietConsent()).doFilter(request, response);
         assertEquals(List.of(true, true, true), hosted.verifies.stream().map(VerifyTelemetry::consentFirst).toList());
+    }
+
+    /** Neither a refused pass nor one with another credential ends what the consent filter in front stands for. */
+    @Test
+    void aRefusedPassLeavesTheNextOneHeldToTheConsent() throws Exception {
+        hosted.afterFirst = () -> hosted.inline = DENIED;
+        MockHttpServletRequest request = call();
+        AgentAdmitFilter behind = scope("other:x", null);
+        FilterChain never = (q, r) -> fail("the refused call reached the app");
+        chain((req, res) -> {
+            request.setDispatcherType(DispatcherType.INCLUDE);
+            behind.doFilter(req, new MockHttpServletResponse(), never);
+            request.removeHeader("Authorization");
+            request.addHeader("Authorization", "Bearer ag_at_two");
+            behind.doFilter(req, new MockHttpServletResponse(), answer(200));
+            quietConsent().doFilter(req, new MockHttpServletResponse(), never);
+            hosted.inline = GRANTED;
+            quietConsent().doFilter(req, new MockHttpServletResponse(), answer(200));
+            hosted.inline = DENIED;
+            request.removeHeader("Authorization");
+            request.addHeader("Authorization", "Bearer ag_at_one");
+            MockHttpServletResponse last = new MockHttpServletResponse();
+            behind.doFilter(req, last, never);
+            assertEquals(403, last.getStatus());
+        }, quietConsent()).doFilter(request, response);
+        assertEquals(List.of(true, true, false, true, true, true),
+            hosted.verifies.stream().map(VerifyTelemetry::consentFirst).toList());
+        assertNull(request.getAttribute(ConsentedCall.FRONT_ATTRIBUTE));
     }
 
     @Test

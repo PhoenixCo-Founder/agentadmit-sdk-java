@@ -394,7 +394,7 @@ public class AgentAdmitFilter implements Filter {
      * has cleared.)
      */
     static final String[] VERIFICATION_ATTRIBUTES = {
-        VERIFIED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE, ConsentedCall.FRONT_ATTRIBUTE,
+        VERIFIED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE,
         "agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
         "agentadmit.connectionId", "agentadmit.agentLabel", "agentadmit.presence",
         "agentadmit.actionConfirmation", "agentadmit.auditRowId",
@@ -769,7 +769,6 @@ public class AgentAdmitFilter implements Filter {
                             CallerConsentFilter.AGENTS_NOT_ENABLED_MESSAGE);
                         return;
                     }
-                    httpReq.setAttribute(ConsentedCall.FRONT_ATTRIBUTE, front);
                 }
                 if (consented != null) consented.publishDecision(httpReq);
 

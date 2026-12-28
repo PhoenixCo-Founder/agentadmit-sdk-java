@@ -528,9 +528,11 @@ not resolve the scope before dispatch and the call still reaches the handler,
 that does not) and the handler does not run. Without `forScopes` such a call
 would run on the standing grant alone when the token holds the scope.
 
-`AgentAdmitFilter` does not read the data owner's consent. When the payment
-scope was resolved, the two filters verify the call separately, and each
-successful verify counts toward the daily limit on calls the user set.
+`AgentAdmitFilter` on its own does not read the data owner's consent; behind
+`CallerConsentFilter` it ends the call when its own verify answer refuses it
+(2.1.0). When the payment scope was resolved, the two filters verify the call
+separately, and each successful verify counts toward the daily limit on calls
+the user set.
 
 `ActionSummary.describe(HttpServletRequest, byte[] body)` receives the request
 and the RAW body bytes, already cached — the filter wraps the request so your

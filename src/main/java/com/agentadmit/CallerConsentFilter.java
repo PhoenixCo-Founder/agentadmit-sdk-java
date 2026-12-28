@@ -388,10 +388,13 @@ public class CallerConsentFilter implements Filter {
                     && AgentAdmitFilter.isReportable(result.auditRowId()) && call.claimReport()) {
                 tracking = new AsyncTrackingHttpServletRequest(httpReq);
             }
+            Object outerFront = httpReq.getAttribute(ConsentedCall.FRONT_ATTRIBUTE);
+            httpReq.setAttribute(ConsentedCall.FRONT_ATTRIBUTE, call);
             try {
                 chain.doFilter(tracking != null ? tracking : request, response);
             } finally {
                 call.end();
+                setOrRemove(httpReq, ConsentedCall.FRONT_ATTRIBUTE, outerFront);
             }
             AgentAdmitFilter.reportAfterChain(introspectionClient, tracking, response, result.auditRowId());
             return;
