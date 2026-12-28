@@ -107,6 +107,16 @@ class OutcomeReportingTest {
     }
 
     @Test
+    void aBlankRowIdIsNoReceipt() {
+        for (String row : new String[] {"", "  "}) {
+            CapturingClient client = new CapturingClient(null,
+                stubResponse(201, "{\"outcome_row_id\":\"" + row + "\",\"outcome\":\"executed\"}"));
+            assertThrows(AgentAdmitException.class,
+                () -> client.reportOutcome(AUDIT_ROW, IntrospectionClient.Outcome.EXECUTED, null));
+        }
+    }
+
+    @Test
     void verifyParsesAuditRowId() {
         CapturingClient client = new CapturingClient(
             stubResponse(200, verifyBodyWithAuditRow(AUDIT_ROW)),

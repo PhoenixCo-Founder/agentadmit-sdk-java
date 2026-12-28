@@ -35,6 +35,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -136,14 +137,18 @@ class QuickStartTest {
     @Test
     void anAgentsCallIsVerifiedOnceAndOnlyTheWriteIsReported() throws Exception {
         List<String> hosted = new CopyOnWriteArrayList<>();
+        AtomicBoolean consent = new AtomicBoolean(true);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            boolean verify = exchange.getRequestURI().getPath().endsWith("/verify");
-            hosted.add(verify ? "verify" : body.replaceAll(".*\"outcome\":\"(\\w+)\".*", "$1"));
+            String path = exchange.getRequestURI().getPath();
+            boolean verify = path.endsWith("/verify");
+            hosted.add(verify
+                    ? "verify " + field(body, "scope_used") + (body.contains("\"consent_first\":true") ? " consent first" : "")
+                    : path.replaceFirst(".*/audit/", "") + " " + field(body, "outcome"));
             byte[] answer = (verify
                     ? "{\"active\":true,\"user_id\":\"u1\",\"connection_id\":\"c1\",\"scopes\":[\"read:orders\",\"create:orders\"],"
-                        + "\"consent\":{\"caller_class\":\"external_agent\",\"granted\":true,\"source\":\"user\"},\"audit_row_id\":\"r1\"}"
+                        + "\"consent\":{\"caller_class\":\"external_agent\",\"granted\":" + consent + ",\"source\":\"user\"},\"audit_row_id\":\"r1\"}"
                     : "{\"outcome_row_id\":\"o1\",\"outcome\":\"executed\"}").getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, answer.length);
@@ -160,7 +165,7 @@ class QuickStartTest {
             HttpResponse<String> read = send(HttpRequest.newBuilder(URI.create(app)).header("Authorization", "Bearer ag_at_x"));
             assertThat(read.statusCode()).isEqualTo(200);
             assertThat(read.body()).contains("u1");
-            assertThat(hosted).containsExactly("verify");
+            assertThat(hosted).containsExactly("verify read:orders consent first");
 
             hosted.clear();
             assertThat(send(HttpRequest.newBuilder(URI.create(app)).header("Authorization", "Bearer ag_at_x")
@@ -169,7 +174,19 @@ class QuickStartTest {
             for (int i = 0; i < 50 && hosted.size() < 2; i++) {
                 Thread.sleep(20); // the report may follow the response
             }
-            assertThat(hosted).containsExactly("verify", "executed");
+            assertThat(hosted).containsExactly("verify create:orders consent first", "r1/outcome executed");
+
+            // Consent switched off, both scopes still granted: the gate itself refuses.
+            consent.set(false);
+            hosted.clear();
+            HttpResponse<String> refused = send(HttpRequest.newBuilder(URI.create(app)).header("Authorization", "Bearer ag_at_x"));
+            assertThat(refused.statusCode()).isEqualTo(403);
+            assertThat(refused.body()).contains("consent_not_granted");
+            refused = send(HttpRequest.newBuilder(URI.create(app)).header("Authorization", "Bearer ag_at_x")
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{\"item\":\"x\"}")));
+            assertThat(refused.statusCode()).isEqualTo(403);
+            assertThat(refused.body()).contains("consent_not_granted");
+            assertThat(hosted).containsExactly("verify read:orders consent first", "verify create:orders consent first");
 
             hosted.clear();
             assertThat(send(HttpRequest.newBuilder(URI.create(app))).statusCode()).isEqualTo(401);
@@ -177,6 +194,10 @@ class QuickStartTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    private static String field(String json, String name) {
+        return json.replaceAll(".*\"" + name + "\":\"([^\"]+)\".*", "$1");
     }
 
     private static HttpResponse<String> send(HttpRequest.Builder request) throws Exception {

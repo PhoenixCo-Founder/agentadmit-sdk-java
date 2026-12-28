@@ -15,7 +15,7 @@ Add the SDK next to your app's own Spring Boot web and AOP starters. The SDK doe
 <dependency>
     <groupId>com.agentadmit</groupId>
     <artifactId>agentadmit-sdk</artifactId>
-    <version>2.0.0</version>
+    <version>2.1.0</version>
 </dependency>
 <dependency>
     <groupId>org.springframework.boot</groupId>
@@ -28,7 +28,7 @@ Add the SDK next to your app's own Spring Boot web and AOP starters. The SDK doe
 </dependency>
 ```
 
-Gradle: `implementation 'com.agentadmit:agentadmit-sdk:2.0.0'` with the same two starters.
+Gradle: `implementation 'com.agentadmit:agentadmit-sdk:2.1.0'` with the same two starters.
 
 The SDK ships a Spring Boot auto-configuration (`META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`), so no `@ComponentScan` or manual bean registration is needed -- in a servlet (Spring MVC) app the filter and scope-enforcement aspect activate automatically when the jar is on the classpath.
 
@@ -221,7 +221,7 @@ In-app AI goes through the Consent Ledger and is refused when that gives no clea
 What the gate does with an agent's call:
 
 - **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
-- **One verify call.** Since 2.1.0, an `AgentAdmitFilter` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, uses another `IntrospectionClient`, or sends a summary, a body digest or money, and in every dispatch other than `REQUEST` (a forward, an include, an error dispatch). Each successful verify counts toward the daily limit on calls the user set.
+- **One verify call.** Since 2.1.0, an `AgentAdmitFilter` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or a scope this gate did not name, uses another `IntrospectionClient`, or sends a summary, a body digest or money, and in every dispatch other than `REQUEST` (a forward, an include, an error dispatch). Each successful verify counts toward the daily limit on calls the user set.
 - **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scopeGroup` set, since 2.1.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
 - **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
 - **Your own classifier.** `classifyNonAgent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 2.1.0 logged once as an error, without the value.
@@ -243,9 +243,11 @@ if (!result.isPresenceVerified()) {
 For sensitive endpoints, enforce it declaratively the same way you enforce scopes:
 
 ```java
-@PostMapping("/api/payments")
+// Behind a CallerConsentFilter for this path, as in the Quick Start.
+@PostMapping("/api/transfers")
+@RequireScope("write:transfers")
 @RequirePresence
-public Receipt createPayment(...) { ... }
+public Receipt createTransfer(...) { ... }
 ```
 
 Requests without an agent token get a 401 (matching `@RequireScope`); agent requests whose connection lacks a completed ceremony get a 403 `presence_required`. The raw `Presence` record (`verified`, `method`, `uv`, `verifiedAt`) is also available via `result.presence()` and the `agentadmit.presence` request attribute.
@@ -392,9 +394,16 @@ the chain has returned and never changes the response. By the HTTP status:
 below 400 is `executed`, 400 to 499 is `failed`, and since 2.1.0 500 to 599 is
 `unknown`, because a server error does not say whether the change was stored
 (before, it was `failed`, so rows written from 2.1.0 on differ). Nothing is
-reported for a person, for in-app AI, for a call a gate refused, or when the
-handler threw through the filter. A call that both filters accepted has one
-report. A failed report is a warning in the log (before 2.1.0 a debug line).
+reported for a person, for in-app AI, or when the handler threw through the
+filter. A failed report is a warning in the log (before 2.1.0 a debug line).
+
+A report belongs to one verify call. A filter reports nothing for a call it
+refuses itself. Filters that share a verify call (see
+[Consent Ledger](#consent-ledger-caller-identity-consent)) send one report; a
+filter that verified for itself has a row and a report of its own. When a filter
+or a scope annotation behind the reporting filter refuses the call, the
+reporting filter's row is reported as `failed`. On a route where two filters
+verify for themselves, turn the option on at the last one only.
 
 The status is the one the response has when the filter's chain returns: what a
 filter in front makes of the response afterwards is not seen.
@@ -412,7 +421,7 @@ attribute:
 /** A failed report must not change the answer your app gives. */
 void report(String auditRowId, IntrospectionClient.Outcome outcome,
             IntrospectionClient.StatusClass statusClass) {
-    if (auditRowId == null) {
+    if (auditRowId == null || auditRowId.isBlank()) {
         return;
     }
     try {
@@ -479,9 +488,22 @@ How a call flows:
    the call proceeds. The audit row names the confirmation.
 
 Register the filter with an action summary for the routes whose scopes are
-confirm-each-time:
+confirm-each-time, and the consent filter in front of it:
 
 ```java
+// The data owner's consent for external agents. No scope here: the
+// AgentAdmitFilter behind it declares the scope, together with the summary.
+@Bean
+FilterRegistrationBean<CallerConsentFilter> confirmedRoutesConsent(
+        AgentAdmitConfig config, IntrospectionClient introspectionClient) {
+    var registration = new FilterRegistrationBean<>(new CallerConsentFilter(
+        config, introspectionClient, new ConsentClient(config),
+        new CallerConsentFilter.Options(null, null, null, null, false)));
+    registration.addUrlPatterns("/api/payments"); // every confirm-each-time path
+    registration.setOrder(Ordered.LOWEST_PRECEDENCE - 10);
+    return registration;
+}
+
 @Bean
 AgentAdmitFilter agentAdmitFilter(AgentAdmitConfig config,
                                   IntrospectionClient introspectionClient,
@@ -491,6 +513,10 @@ AgentAdmitFilter agentAdmitFilter(AgentAdmitConfig config,
             "Pay " + trainerOf(body) + " $" + amountOf(body)));
 }
 ```
+
+`AgentAdmitFilter` does not read the data owner's consent. The two filters
+verify such a call separately, and each successful verify counts toward the
+daily limit on calls the user set.
 
 `ActionSummary.describe(HttpServletRequest, byte[] body)` receives the request
 and the RAW body bytes, already cached — the filter wraps the request so your
@@ -589,7 +615,9 @@ confirm-each-time routes. Put every scope whose route needs a summary and a
 digest into `forScopes`, not only the scopes that move money: a route whose
 scope is not in the set is verified without a digest and without a summary.
 The example covers two routes, one that pays an invoice and one that deletes
-records; only the first moves money.
+records; only the first moves money. Keep the consent filter of the section
+above in front, with both paths in its URL patterns (`/api/payments` and
+`/api/records/delete`).
 
 The filter resolves the route's scope before your callbacks run, and
 sets it on the request as `AgentAdmitFilter.ROUTE_SCOPE_ATTRIBUTE`, so a
@@ -739,10 +767,11 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   `getDescription()`; it is an `AgentAdmitException`, so existing catch blocks
   still catch it), and the filter answers the agent with HTTP 500
   `server_error` naming the field: it is your app's value, not the agent's
-  token. When the values come from the agent's request, check them in a filter in
-  front of this one and answer your own 400 there: this filter runs before your
-  controller's validation, so a badly written amount would otherwise end as that
-  500.
+  token. This filter runs before your controller's validation. To answer your own
+  400 for a badly written amount, check it in a filter between the consent
+  filter and this one that reads at most your limit, checks a copy, and passes
+  on an `HttpServletRequestWrapper` whose `getInputStream()` and `getReader()`
+  give exactly the bytes it read.
 - Return `null` for an action without money. An exception from your provider,
   including the `IllegalArgumentException` that `ActionMoney` throws for a
   `null` or empty amount or currency or a string holding a lone surrogate, or
@@ -783,8 +812,8 @@ AgentAdmitFilter.Options.withActionSummary((request, body) -> {
   one already read) is not passed on as if it were whole: with only a summary
   it is HTTP 400 `invalid_request`, with a money option it is the HTTP 500
   above. Nothing is sent to verify and your controller does not run. Register
-  this filter ahead of anything that reads the body: a body read earlier and
-  of unknown length cannot be told from an empty one.
+  this filter ahead of anything that reads the body and does not hand on the
+  same bytes: a body read earlier and of unknown length cannot be told from an empty one.
 - Direct callers pass the money on
   `VerifyTelemetry.forRequest(request, scope, digest, summary, money)` or the
   eight-argument `VerifyTelemetry` constructor. With money, the scope must be

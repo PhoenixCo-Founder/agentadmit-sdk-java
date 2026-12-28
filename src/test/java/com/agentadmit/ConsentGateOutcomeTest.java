@@ -293,6 +293,12 @@ class ConsentGateOutcomeTest {
     }
 
     @Test
+    void aRefusalBehindTheReportingFilterIsItsFailedCall() throws Exception {
+        run((req, res) -> ((HttpServletResponse) res).setStatus(403), consent());
+        assertEquals(List.of("row-1 failed 4xx"), hosted.outcomes);
+    }
+
+    @Test
     void aConsentFilterWithoutAScopeDoesNotAnswerForOne() throws Exception {
         run(answer(200), consent(options(null, null)), scope());
         assertEquals(2, hosted.verifies.size());

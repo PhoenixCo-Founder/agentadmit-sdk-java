@@ -347,7 +347,7 @@ public class IntrospectionClient {
             if (statusClassValue != null && parsedStatusClass == null) {
                 throw new AgentAdmitException("Outcome response field 'status_class' is invalid", 502);
             }
-            if (outcomeRowId == null || parsedOutcome == null) {
+            if (outcomeRowId == null || outcomeRowId.isBlank() || parsedOutcome == null) {
                 throw new AgentAdmitException("Outcome response malformed", 502);
             }
             return new OutcomeReport(outcomeRowId, parsedOutcome, parsedStatusClass, chainSeq, rowHash, reportedAt);

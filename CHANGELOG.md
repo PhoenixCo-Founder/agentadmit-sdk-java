@@ -1,18 +1,18 @@
 # Changelog
 
-## Unreleased (2.1.0)
+## 2.1.0 (2026-12)
 
 Consent gate and outcome reports:
 
 - **Automatic outcome reports: a response status of 500 to 599 is reported as `unknown`** (before: `failed`); 400 to 499 stays `failed`. A server error does not say whether the change was stored. Rows written from this version on differ from earlier ones. `Outcome.fromStatusCode(int)` is public.
-- `CallerConsentFilter.Options.withOutcomeReporting()`: the consent gate can report the outcome of a permitted agent call, off by default. A call that both filters accepted has one report.
+- `CallerConsentFilter.Options.withOutcomeReporting()`: the consent gate can report the outcome of a permitted agent call, off by default. A verify call that both filters share has one report.
 - An `AgentAdmitFilter` behind a `CallerConsentFilter` uses its verify answer in a `REQUEST` dispatch when it would ask the same; before, the call was verified and counted twice. The consent filter has to run in front: the README's Quick Start shows the order.
 - **A `scopeGroup` on `CallerConsentFilter` is asked for in the Consent Ledger** after a verify answer that permits external agents as a whole (one more hosted call, counted like any consent check). Before, a group the user had switched off could be served.
 - A failed outcome report is logged as a warning (before: debug).
 - `ConsentClient.checkConsent` refuses an answer without a true or false `granted`, and any status outside 2xx.
 - An agent token after more than one space is an agent's call in both filters; before, it was treated as a person's.
 - `classifyNonAgent` returning an unknown value is still treated as a person, now with one error line that does not print the value.
-- The action summary is never cut inside a character.
+- The action summary is never cut inside a surrogate pair.
 - README: the first example uses the consent gate.
 
 Confirm each time, and the rest:

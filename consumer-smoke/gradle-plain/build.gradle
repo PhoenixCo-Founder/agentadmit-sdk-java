@@ -10,5 +10,5 @@ repositories {
 }
 
 dependencies {
-    implementation "com.agentadmit:agentadmit-sdk:${findProperty('sdkVersion') ?: '2.0.0'}"
+    implementation "com.agentadmit:agentadmit-sdk:${findProperty('sdkVersion') ?: '2.1.0'}"
 }
