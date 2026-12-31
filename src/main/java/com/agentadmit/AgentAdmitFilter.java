@@ -97,11 +97,17 @@ public class AgentAdmitFilter implements Filter {
      *        set, no digest is sent, but the agent's attestation header is
      *        forwarded either way.
      * @param reportOutcomeAfterResponse when true, the filter reports
-     *        {@code executed} for final response status codes below 400 and
-     *        {@code failed} for status codes 400 and above, after the app
-     *        response has completed normally. Aborted/missing responses are
-     *        never reported, and reporting failures are logged without
-     *        replacing the app response. 2.1.0: when the request reports
+     *        {@code executed} for response status codes below 400,
+     *        {@code failed} for 400 to 499 and, since 2.1.0, {@code unknown}
+     *        for 500 to 599 (a server error does not say whether the action
+     *        happened), after the app response has completed normally.
+     *        Aborted/missing responses are never reported, and reporting
+     *        failures are logged as warnings without replacing the app
+     *        response. The status is the one the response has when the chain
+     *        behind this filter returns; what a filter in front of it makes
+     *        of the response afterwards is not seen. 2.1.0: behind a
+     *        {@link CallerConsentFilter} that verified the same call there is
+     *        one report, by the first of the two that asks for it. When the request reports
      *        {@code isAsyncStarted()} as the chain returns (the handler
      *        started asynchronous processing), or a Spring MVC asynchronous
      *        result is waiting for its dispatch, the status is not final and
@@ -382,13 +388,13 @@ public class AgentAdmitFilter implements Filter {
      * back refused) reads the confirmation, audit row, agent, scope or
      * consent verdict of an earlier verification of the same request as
      * this one's. ({@code agentadmit.consent} and
-     * {@code agentadmit.callerClass} are written by
-     * {@link CallerConsentFilter} only; this filter removes them and writes
-     * neither. {@link CallerConsentFilter} publishes its own class AFTER it
+     * {@code agentadmit.callerClass} are {@link CallerConsentFilter}'s; this
+     * filter removes them and writes them back only behind that filter, for
+     * the same call. {@link CallerConsentFilter} publishes its own class AFTER it
      * has cleared.)
      */
-    private static final String[] VERIFICATION_ATTRIBUTES = {
-        VERIFIED_CALL_ATTRIBUTE,
+    static final String[] VERIFICATION_ATTRIBUTES = {
+        VERIFIED_CALL_ATTRIBUTE, ConsentedCall.ATTRIBUTE,
         "agentadmit.authType", "agentadmit.userId", "agentadmit.scopes",
         "agentadmit.connectionId", "agentadmit.agentLabel", "agentadmit.presence",
         "agentadmit.actionConfirmation", "agentadmit.auditRowId",
@@ -524,7 +530,8 @@ public class AgentAdmitFilter implements Filter {
      * holds a concurrent result, so the handler method is not invoked again),
      * and only when the token, method, request URI and query string are
      * those of the call this same filter was the last to accept on the
-     * request. The resolver and the callbacks do not run on that pass (the
+     * request (or, behind a {@link CallerConsentFilter}, those of the call
+     * both filters accepted). The resolver and the callbacks do not run on that pass (the
      * body they may read was consumed on the first one). A second verify there would find a confirm-each-time
      * confirmation already spent. Every other {@code ASYNC} dispatch (an
      * {@code AsyncContext.dispatch} of the app's own, another route or query,
@@ -552,6 +559,21 @@ public class AgentAdmitFilter implements Filter {
      * cannot tell one made earlier in the same dispatch from one made in an
      * earlier dispatch, and it decides nothing for a caller without a token.
      *
+     * <p><b>Behind a {@link CallerConsentFilter} (2.1.0).</b> A call that
+     * filter has just verified and permitted is not verified again here when
+     * this filter would ask nothing new: a {@code REQUEST} dispatch, same
+     * client, token, method, address and confirmation header, the same scope or none, and no
+     * summary, digest or money of this filter's own. The attributes the
+     * consent filter wrote are then what the handler reads. In every other
+     * dispatch each filter verifies for itself. While the consent filter's
+     * chain runs, a verify call of this filter's own for the same token asks
+     * for consent before the scope too: an answer that refuses consent ends
+     * the call with 403 {@code consent_not_granted}, one that names another
+     * user with 401. For the same call the handler keeps reading the caller
+     * class and the verdict the consent filter went by. The dispatch that renders the
+     * asynchronous result of a call both filters accepted, on one verify call
+     * or on two, is verified by neither.
+     *
      * <p><b>Outcome reporting and async (2.1.0).</b> With outcome reporting
      * on, a call that will be reported goes down the chain in a request
      * wrapper that remembers a {@code startAsync}; nothing is reported for a
@@ -565,21 +587,19 @@ public class AgentAdmitFilter implements Filter {
             throws IOException, ServletException {
 
         HttpServletRequest httpReq = (HttpServletRequest) request;
-        String auth = httpReq.getHeader("Authorization");
         // 2.1.0: this invocation's own audit row, kept locally so a forward
         // through the filter again never reports against another pass's row.
         String ownAuditRowId = null;
         // 2.1.0: the wrapper THIS pass sends down the chain; it remembers a
         // startAsync made during the pass.
         AsyncTrackingHttpServletRequest tracking = null;
+        // 2.1.0: the call of the consent filter in front, when this pass goes by it.
+        ConsentedCall consented = null;
+        // 2.1.0: the consent filter in front, for a verify call of this pass's own.
+        ConsentedCall front = null;
 
-        // RFC 7235: auth-scheme is case-insensitive, so match "bearer" in any
-        // casing. The ag_at_ token prefix that follows remains case-sensitive.
-        if (auth != null
-                && auth.length() > 7
-                && auth.substring(0, 7).equalsIgnoreCase("Bearer ")
-                && auth.substring(7).startsWith(config.getTokenPrefixAccess())) {
-            String token = auth.substring(7); // Remove "Bearer " (any casing)
+        String token = agentTokenOf(httpReq, config);
+        if (token != null) {
 
             // Confirm-each-time (1.11.0): on a route group with an action
             // summary, cache the body BEFORE reading it so the digest and the
@@ -614,6 +634,12 @@ public class AgentAdmitFilter implements Filter {
             // confirmation, audit row, agent or scope attribute for this
             // pass's resolver and callbacks to read, or to survive a refusal
             // of this pass.
+            //
+            // 2.1.0: a call the consent filter in front has just verified is
+            // looked up before the removal and put back below, when this pass
+            // would ask the hosted service nothing new.
+            consented = ConsentedCall.of(httpReq, introspectionClient, token);
+            front = ConsentedCall.inFrontOf(httpReq, token);
             clearVerificationAttributes(httpReq);
             // The call as the container handed it over (the wrapper below
             // changes none of these values).
@@ -666,6 +692,26 @@ public class AgentAdmitFilter implements Filter {
                 }
             }
 
+            // 2.1.0: the same call, already verified and permitted by the
+            // consent filter in front: one verify, one audit row. A route that
+            // sends a summary, a digest or money asks more than that filter
+            // did and is verified here.
+            if (consented != null && !bodyRoute && consented.answersFor(original, scopeUsed)) {
+                consented.publish(httpReq, this);
+                setOrRemove(httpReq, DECLARED_SCOPE_ATTRIBUTE,
+                    scopeUsed == null || scopeUsed.isBlank() ? null : scopeUsed);
+                setOrRemove(httpReq, ACTION_BODY_SCOPES_ATTRIBUTE, options.bodyScopes());
+                if (options.reportOutcomeAfterResponse() && isReportable(consented.auditRowId())
+                        && consented.claimReport()) {
+                    ownAuditRowId = consented.auditRowId();
+                    tracking = new AsyncTrackingHttpServletRequest(httpReq);
+                    request = tracking;
+                }
+                chain.doFilter(request, response);
+                reportAfterChain(introspectionClient, tracking, response, ownAuditRowId);
+                return;
+            }
+
             // 2.1.0: the money of this action. A provider that throws fails
             // the call before verify; null means this request moves none.
             ActionMoney money = null;
@@ -709,8 +755,22 @@ public class AgentAdmitFilter implements Filter {
                         VerifyTelemetry.requestDigestFor(body),
                         bodyRoute ? describeAction(httpReq, body) : null,
                         money);
+                if (front != null) telemetry = telemetry.withConsentFirst();
                 IntrospectionClient.IntrospectionResult result =
                     introspectionClient.verify(token, telemetry);
+                if (front != null) {
+                    if (!java.util.Objects.equals(front.owner(), result.userId())) {
+                        writeError((HttpServletResponse) response, 401, "invalid_token",
+                            "Two verify answers for this call name different users");
+                        return;
+                    }
+                    if (result.consent() != null && Boolean.FALSE.equals(result.consent().get("granted"))) {
+                        writeError((HttpServletResponse) response, 403, "consent_not_granted",
+                            CallerConsentFilter.AGENTS_NOT_ENABLED_MESSAGE);
+                        return;
+                    }
+                }
+                if (consented != null) consented.publishDecision(httpReq);
 
                 httpReq.setAttribute("agentadmit.authType", "agent");
                 // Written (or removed) on EVERY verify, so a second pass of the
@@ -744,10 +804,11 @@ public class AgentAdmitFilter implements Filter {
                 // Accepted: Spring MVC's result dispatch of this same call
                 // is not verified again (see the dispatcher-types note above).
                 httpReq.setAttribute(VERIFIED_CALL_ATTRIBUTE, verifiedCallOf(this, original, token));
+                if (consented != null) consented.supersededBy(this, httpReq);
                 // A call this pass will report: what goes down the chain
                 // remembers a startAsync (the body wrapper already does).
                 if (tracking == null && options.reportOutcomeAfterResponse()
-                        && ownAuditRowId != null && !ownAuditRowId.isBlank()) {
+                        && isReportable(ownAuditRowId)) {
                     tracking = new AsyncTrackingHttpServletRequest(httpReq);
                     httpReq = tracking;
                     request = tracking;
@@ -796,22 +857,63 @@ public class AgentAdmitFilter implements Filter {
 
         chain.doFilter(request, response);
 
-        if (options.reportOutcomeAfterResponse()
-                && response instanceof HttpServletResponse httpResp
-                && request instanceof HttpServletRequest postReq) {
-            // 2.1.0: a handler that started asynchronous processing has no
-            // final status yet, and whether it ends well is not observable
-            // from here (an aborted write still completes the cycle with the
-            // status unchanged). Nothing is reported; the app reports it.
-            // A Spring MVC result that is already waiting for its dispatch
-            // counts too: some containers stop reporting isAsyncStarted()
-            // once the dispatch has been requested. So does any startAsync
-            // made through this pass's request, whatever the request says
-            // now (a servlet that started async and dispatched at once).
-            if ((tracking == null || !tracking.asyncStartedDuringPass())
-                    && !postReq.isAsyncStarted() && !rendersConcurrentResult(postReq)) {
-                reportAutomaticOutcome(postReq, httpResp, ownAuditRowId);
-            }
+        if (options.reportOutcomeAfterResponse()) {
+            reportAfterChain(introspectionClient, tracking, response, ownAuditRowId);
+        }
+    }
+
+    /**
+     * The agent token of a request, or {@code null} when its credential is
+     * not one. RFC 7235: the scheme is case-insensitive and any number of
+     * spaces may follow it; the token prefix is case-sensitive. Shared with
+     * {@link CallerConsentFilter}.
+     */
+    static String agentTokenOf(HttpServletRequest request, AgentAdmitConfig config) {
+        String auth = request.getHeader("Authorization");
+        if (auth == null || auth.length() <= 7 || !auth.substring(0, 7).equalsIgnoreCase("Bearer ")) {
+            return null;
+        }
+        String token = auth.substring(7).trim();
+        return token.startsWith(config.getTokenPrefixAccess()) ? token : null;
+    }
+
+    static boolean isReportable(String auditRowId) {
+        return auditRowId != null && !auditRowId.isBlank();
+    }
+
+    /**
+     * Report the call of {@code auditRowId} by the status of the response,
+     * after the chain returned normally (an exception is no answer to report).
+     * Nothing for a pass that reports nothing: no row, or no request of its
+     * own sent down the chain. Shared with {@link CallerConsentFilter}.
+     *
+     * <p>A handler that started asynchronous processing has no final status
+     * yet, and whether it ends well is not observable from here (an aborted
+     * write still completes the cycle with the status unchanged). Nothing is
+     * reported; the app reports it. A Spring MVC result that is already
+     * waiting for its dispatch counts too: some containers stop reporting
+     * {@code isAsyncStarted()} once the dispatch has been requested. So does
+     * any {@code startAsync} made through this pass's request, whatever the
+     * request says now (a servlet that started async and dispatched at once).
+     */
+    static void reportAfterChain(IntrospectionClient client, AsyncTrackingHttpServletRequest tracking,
+                                 ServletResponse response, String auditRowId) {
+        if (tracking == null || !isReportable(auditRowId)
+                || !(response instanceof HttpServletResponse httpResp)
+                || tracking.asyncStartedDuringPass() || tracking.isAsyncStarted()
+                || rendersConcurrentResult(tracking)) {
+            return;
+        }
+        int status = httpResp.getStatus();
+        IntrospectionClient.Outcome outcome = IntrospectionClient.Outcome.fromStatusCode(status);
+        if (outcome == null) {
+            return;
+        }
+        try {
+            client.reportOutcome(auditRowId, outcome, IntrospectionClient.StatusClass.fromStatusCode(status));
+        } catch (RuntimeException e) {
+            logger.warn("AgentAdmit: outcome report for audit row {} failed; the app's response is unchanged: {}",
+                auditRowId, e.getMessage());
         }
     }
 
@@ -843,9 +945,21 @@ public class AgentAdmitFilter implements Filter {
     static boolean isResultDispatchOfAcceptedCall(Object filter, HttpServletRequest request, String token) {
         return request.getDispatcherType() == DispatcherType.ASYNC
             && request.getAttribute(VERIFIED_CALL_ATTRIBUTE) instanceof VerifiedCall accepted
-            && accepted.filter() == filter
+            && (accepted.filter() == filter || ConsentedCall.isSharedBy(request, filter))
             && rendersConcurrentResult(request)
-            && accepted.equals(verifiedCallOf(filter, request, token));
+            && isSameCall(accepted, request, token);
+    }
+
+    /** True when {@code verifiedCall} is a record of this token, method, request URI and query string. */
+    static boolean isSameCall(Object verifiedCall, HttpServletRequest request, String token) {
+        return verifiedCall instanceof VerifiedCall accepted
+            && accepted.equals(verifiedCallOf(accepted.filter(), request, token));
+    }
+
+    /** True when {@code verifiedCall} is a record of a call with this token. */
+    static boolean isSameToken(Object verifiedCall, String token) {
+        return verifiedCall instanceof VerifiedCall accepted && accepted.tokenDigest().equals(
+            VerifyTelemetry.requestDigestFor(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 
     /**
@@ -950,32 +1064,6 @@ public class AgentAdmitFilter implements Filter {
             // call verified without its scope asks for no confirmation.
             logger.debug("AgentAdmit: scope_used resolution failed; omitting from telemetry", e);
             return null;
-        }
-    }
-
-    /**
-     * Report the response outcome for an accepted AgentAdmit call after the
-     * application has completed its response. This deliberately runs only
-     * after {@code chain.doFilter} returns normally; exceptions or missing
-     * status codes mean there is no observed app response to report.
-     */
-    private void reportAutomaticOutcome(HttpServletRequest request, HttpServletResponse response,
-                                        String rowId) {
-        if (rowId == null || rowId.isBlank()) {
-            return;
-        }
-        IntrospectionClient.StatusClass statusClass =
-            IntrospectionClient.StatusClass.fromStatusCode(response.getStatus());
-        if (statusClass == null) {
-            return;
-        }
-        IntrospectionClient.Outcome outcome = response.getStatus() < 400
-            ? IntrospectionClient.Outcome.EXECUTED
-            : IntrospectionClient.Outcome.FAILED;
-        try {
-            introspectionClient.reportOutcome(rowId, outcome, statusClass);
-        } catch (RuntimeException e) {
-            logger.debug("AgentAdmit: outcome reporting failed after app response; preserving response", e);
         }
     }
 }

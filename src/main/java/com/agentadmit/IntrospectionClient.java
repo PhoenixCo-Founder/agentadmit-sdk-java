@@ -347,7 +347,7 @@ public class IntrospectionClient {
             if (statusClassValue != null && parsedStatusClass == null) {
                 throw new AgentAdmitException("Outcome response field 'status_class' is invalid", 502);
             }
-            if (outcomeRowId == null || parsedOutcome == null) {
+            if (outcomeRowId == null || outcomeRowId.isBlank() || parsedOutcome == null) {
                 throw new AgentAdmitException("Outcome response malformed", 502);
             }
             return new OutcomeReport(outcomeRowId, parsedOutcome, parsedStatusClass, chainSeq, rowHash, reportedAt);
@@ -903,7 +903,10 @@ public class IntrospectionClient {
         EXECUTED("executed"),
         /** The app observed a failed downstream response. */
         FAILED("failed"),
-        /** Explicit caller-reported unknown result; never used by automatic mapping. */
+        /**
+         * It is not known whether the action happened. Since 2.1.0 also what
+         * the automatic mapping says of a server error (500 to 599).
+         */
         UNKNOWN("unknown");
 
         private final String wireValue;
@@ -919,6 +922,20 @@ public class IntrospectionClient {
          */
         public String wireValue() {
             return wireValue;
+        }
+
+        /**
+         * 2.1.0: the outcome an HTTP response status stands for, as the
+         * automatic option reports it: {@link #EXECUTED} below 400,
+         * {@link #FAILED} for 400 to 499, {@link #UNKNOWN} for 500 to 599 (a
+         * server error does not say whether the action happened).
+         *
+         * @param status HTTP status code
+         * @return the outcome, or {@code null} outside 100-599
+         */
+        public static Outcome fromStatusCode(int status) {
+            if (status < 100 || status > 599) return null;
+            return status < 400 ? EXECUTED : status < 500 ? FAILED : UNKNOWN;
         }
 
         static Outcome fromWireValue(String value) {

@@ -252,7 +252,24 @@ class ActionMoneyTest {
             .doFilter(post("{}"), resp, new MockFilterChain());
         assertEquals(500, resp.getStatus());
         assertEquals("server_error", json(resp).get("error"));
-        assertTrue(((String) json(resp).get("error_description")).contains("action_amount"));
+        assertEquals("The authorization service refused action field(s) action_amount",
+            json(resp).get("error_description"), "the hosted free text stays with the app");
+    }
+
+    @Test
+    void theSummaryIsCutBetweenCharactersInUtf16Units() {
+        String a = "a".repeat(199);
+        String emoji = new String(Character.toChars(0x1F600));
+        for (String[] c : new String[][] {
+                {a + emoji + "z", a},
+                {a.substring(1) + emoji + "z", a.substring(1) + emoji},
+                {emoji.repeat(150), emoji.repeat(100)},
+                {a + " next", a},
+                {"  Pay invoice 1042  ", "Pay invoice 1042"}}) {
+            VerifyTelemetry t = new VerifyTelemetry("write:payments", null, null, false, null, null, c[0]);
+            assertEquals(c[1], t.actionSummary());
+            assertEquals(c[1], new VerifyTelemetry("write:payments", null, null, false, null, null, c[1]).actionSummary());
+        }
     }
 
     @Test
@@ -305,6 +322,9 @@ class ActionMoneyTest {
             AgentAdmitException.ConfirmationDeclinedDenial.class,
             () -> new Capturing(stub(200, declined)).verify("ag_at_x"));
         assertEquals("50.00", dd.getDeclined().amount());
+        assertEquals("USD", dd.getDeclined().currency());
+        assertEquals("50.00", dd.getDeclined().toWireMap().get("amount"));
+        assertEquals("USD", dd.getDeclined().toWireMap().get("currency"));
         assertNull(dd.getDeclined().payee());
         assertFalse(dd.getDeclined().toWireMap().containsKey("payee"));
     }
@@ -454,7 +474,10 @@ class ActionMoneyTest {
             assertTrue(declared[0].toLowerCase(java.util.Locale.ROOT).contains("charset=utf-8"), declared[0]);
             Map<String, Object> out = MAPPER.readValue(
                 new String(resp.getContentAsByteArray(), StandardCharsets.UTF_8), Map.class);
-            assertEquals("\u674e\u660e", ((Map<String, Object>) out.get(c[1])).get("payee"));
+            Map<String, Object> block = (Map<String, Object>) out.get(c[1]);
+            assertEquals("50.00", block.get("amount"), c[1]);
+            assertEquals("USD", block.get("currency"), c[1]);
+            assertEquals("\u674e\u660e", block.get("payee"), c[1]);
         }
     }
 
@@ -660,10 +683,29 @@ class ActionMoneyTest {
     /** Runs the filter with forScopes and the given resolver, then the aspect on the payment handler. */
     private static Object filterThenPaymentHandler(RequiredScopeResolver resolver, MockHttpServletResponse resp,
                                                    AgentAdmitFilter.Options options) throws Throwable {
-        Capturing client = new Capturing(stub(200, ACTIVE_BODY));
+        return filterThenPaymentHandler(resolver, resp, options, false);
+    }
+
+    private static Object filterThenPaymentHandler(RequiredScopeResolver resolver, MockHttpServletResponse resp,
+                                                   AgentAdmitFilter.Options options, boolean consentInFront) throws Throwable {
+        Capturing client = new Capturing(stub(200, consentInFront
+            ? ACTIVE_BODY.replaceFirst("\\{", "{\"consent\":{\"caller_class\":\"external_agent\",\"granted\":true,\"source\":\"user\"},")
+            : ACTIVE_BODY));
         MockFilterChain chain = new MockFilterChain();
-        new AgentAdmitFilter(config(), client, resolver, options)
-            .doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        AgentAdmitFilter filter = new AgentAdmitFilter(config(), client, resolver, options);
+        if (consentInFront) {
+            ConsentClient noLedger = new ConsentClient(config()) {
+                @Override
+                public Map<String, Object> checkConsent(String appUserId, String callerClass, String scopeGroup) {
+                    throw new AssertionError("the verify answer carries the verdict");
+                }
+            };
+            new CallerConsentFilter(config(), client, noLedger,
+                new CallerConsentFilter.Options(null, null, null, null, false))
+                .doFilter(post("{}"), new MockHttpServletResponse(), (req, res) -> filter.doFilter(req, res, chain));
+        } else {
+            filter.doFilter(post("{}"), new MockHttpServletResponse(), chain);
+        }
         assertNotNull(chain.getRequest(), "the filter passes the call on");
         org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
             new org.springframework.web.context.request.ServletRequestAttributes(
@@ -688,6 +730,11 @@ class ActionMoneyTest {
             assertNull(result, "the payment handler does not run");
             assertEquals(500, resp.getStatus());
             assertEquals("server_error", json(resp).get("error"));
+            // The README's summary-only filter, behind an unscoped consent filter.
+            MockHttpServletResponse summary = new MockHttpServletResponse();
+            assertNull(filterThenPaymentHandler(failed, summary,
+                AgentAdmitFilter.Options.withActionSummary((r, b) -> "Pay").forScopes(java.util.Set.of("write:payments")), true));
+            assertEquals(500, summary.getStatus());
         }
         // Resolved to the payment scope: the handler runs.
         MockHttpServletResponse ok = new MockHttpServletResponse();
@@ -1347,7 +1394,7 @@ class ActionMoneyTest {
      * Through Spring MVC's own dispatch: a refusal by the scope aspect on a
      * handler that carries @ResponseStatus keeps its status (MVC applies the
      * handler's success status after the method returns), the handler does
-     * not run, and the outcome is reported as failed.
+     * not run, and the outcome is reported by that status.
      */
     @Test
     void aRefusalByTheAspectKeepsItsStatusOnAHandlerWithAResponseStatus() throws Exception {
@@ -1355,6 +1402,7 @@ class ActionMoneyTest {
             .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
             .forScopes(java.util.Set.of("write:payments"));
         String failed = "row_A:" + IntrospectionClient.Outcome.FAILED.name();
+        String unknown = "row_A:" + IntrospectionClient.Outcome.UNKNOWN.name();
 
         // 2.1.0's own refusal: the lookup before dispatch found nothing.
         for (String path : List.of("/api/payments", "/api/payments/quiet")) {
@@ -1366,7 +1414,7 @@ class ActionMoneyTest {
             assertTrue(resp.isCommitted(), path);
             assertEquals("server_error", json(resp).get("error"), path);
             assertEquals(0, CREATED_INVOKED.get(), path + ": the handler does not run");
-            assertEquals(List.of(failed), client.reported, path);
+            assertEquals(List.of(unknown), client.reported, path);
         }
 
         // The older refusals end the same way. A token without the scope: 403.
@@ -1765,6 +1813,7 @@ class ActionMoneyTest {
             .withActionMoney((r, b) -> ActionMoney.of("50.00", "USD"))
             .forScopes(java.util.Set.of("write:payments"));
         String failed = "row_A:" + IntrospectionClient.Outcome.FAILED.name();
+        String unknown = "row_A:" + IntrospectionClient.Outcome.UNKNOWN.name();
         String otherScope = "{\"active\":true,\"user_id\":\"user_1\",\"connection_id\":\"conn_1\","
             + "\"scopes\":[\"read:things\"],\"audit_row_id\":\"row_A\"}";
 
@@ -1783,7 +1832,7 @@ class ActionMoneyTest {
                 assertEquals(500, resp.getStatus(), where + " " + path);
                 assertEquals("server_error", json(resp).get("error"), where + " " + path);
                 assertEquals(0, CREATED_INVOKED.get(), where + " " + path + ": the handler does not run");
-                assertEquals(List.of(failed), client.reported, where + " " + path);
+                assertEquals(List.of(unknown), client.reported, where + " " + path);
 
                 // The 403: a token without the scope.
                 client = new Reporting(stub(200, otherScope));
@@ -1828,7 +1877,7 @@ class ActionMoneyTest {
             assertEquals(ScopeEnforcementAspect.UNCOMMITTED_REFUSAL_REASON, resp.getErrorMessage(), path);
             assertEquals("", resp.getContentAsString(), path + ": the half-written refusal body is taken back");
             assertEquals(0, CREATED_INVOKED.get(), path);
-            assertEquals(List.of(failed), client.reported, path);
+            assertEquals(List.of(unknown), client.reported, path);
 
             client = new Reporting(stub(200, otherScope));
             resp = performThroughFilters(path, lazyFlushFilter(),

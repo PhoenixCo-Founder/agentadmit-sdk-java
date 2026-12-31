@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /**
@@ -57,6 +58,28 @@ import java.util.function.Function;
  * your own authorization to judge. The external_agent path is always
  * authenticated (hosted introspection); the in_app_ai path always evaluates
  * the ledger.
+ *
+ * <p><b>With an {@link AgentAdmitFilter} behind it.</b> Since 2.1.0 a call
+ * both filters see in a {@code REQUEST} dispatch is verified once when they
+ * share the introspection client, name the same scope (or that filter names
+ * none), and that filter sends no summary, digest or money. On a confirm-each-time route whose action summary or
+ * money that filter sends, give the scope to that filter only and leave
+ * {@code requiredScope} out here: this filter sends no summary, digest or
+ * money, so a confirmation its own scoped verify asks for would not cover
+ * them, and the agent's single-use confirmation would be spent here.
+ * The same holds with a {@code scopeGroup}: give the group to this filter
+ * and a confirm-each-time scope to the one behind it. The group is asked for
+ * after the verify call, whose answer names the owner, so with both here a
+ * confirmation can be asked for, or spent, on a call the group then refuses
+ * (the refused call never reaches the app).
+ *
+ * <p>In a {@code FORWARD}, {@code INCLUDE}, {@code ERROR} or {@code ASYNC}
+ * dispatch each filter makes its own verify call. A confirm-each-time route
+ * reached that way needs the same arrangement: the scope on one filter only,
+ * or the second verify finds the confirmation spent. The one exception is the
+ * next paragraph's: the dispatch that renders the asynchronous result of a
+ * call this filter accepted, also when the filter behind it verified that
+ * call again.
  *
  * <p><b>Dispatcher types (2.1.0).</b> Registered for {@code ASYNC}
  * dispatches as well as {@code REQUEST}, the filter passes on, without a
@@ -105,18 +128,52 @@ public class CallerConsentFilter implements Filter {
      *        treating non-agent callers as human sessions.
      * @param requiredScope for the external_agent path, require this scope
      *        (403 {@code insufficient_scope} if not granted).
-     * @param scopeGroup optional finer-than-class consent group for the ledger.
+     * @param scopeGroup optional finer-than-class consent group. The verdict
+     *        a verify call carries is class-wide, so since 2.1.0 an external
+     *        agent that verdict permits is also checked against this group in
+     *        the Consent Ledger (one consent check per call), fail closed.
      * @param gateHuman also gate the human_session class against a stored
      *        human-session consent switch. Off by default: the human path
      *        belongs to your own permission model.
+     * @param reportOutcomeAfterResponse 2.1.0: report the outcome of a
+     *        permitted external-agent call by the status of the app's
+     *        response, exactly as
+     *        {@link AgentAdmitFilter.Options#reportOutcomeAfterResponse()}
+     *        does. Off by default. Nothing is reported for a refused call,
+     *        a person's call or in-app AI.
      */
     public record Options(
         Function<HttpServletRequest, String> resolveDataOwnerId,
         Function<HttpServletRequest, String> classifyNonAgent,
         String requiredScope,
         String scopeGroup,
-        boolean gateHuman
+        boolean gateHuman,
+        boolean reportOutcomeAfterResponse
     ) {
+        /**
+         * Constructor with the argument list before 2.1.0: no outcome report.
+         *
+         * @param resolveDataOwnerId resolves the data owner's identifier
+         * @param classifyNonAgent   tells in-app AI from a human session
+         * @param requiredScope      the scope an external agent needs, or {@code null}
+         * @param scopeGroup         consent group for the ledger, or {@code null}
+         * @param gateHuman          also gate human sessions
+         */
+        public Options(Function<HttpServletRequest, String> resolveDataOwnerId,
+                       Function<HttpServletRequest, String> classifyNonAgent,
+                       String requiredScope, String scopeGroup, boolean gateHuman) {
+            this(resolveDataOwnerId, classifyNonAgent, requiredScope, scopeGroup, gateHuman, false);
+        }
+
+        /**
+         * 2.1.0: these options with the outcome report on.
+         *
+         * @return a copy that reports the outcome of a permitted agent call
+         */
+        public Options withOutcomeReporting() {
+            return new Options(resolveDataOwnerId, classifyNonAgent, requiredScope, scopeGroup, gateHuman, true);
+        }
+
         /** Options enforcing external agents and deferring the human path. */
         public static Options defaults() {
             return new Options(null, null, null, null, false);
@@ -127,6 +184,7 @@ public class CallerConsentFilter implements Filter {
     private final IntrospectionClient introspectionClient;
     private final ConsentClient consentClient;
     private final Options options;
+    private final AtomicBoolean unknownClassLogged = new AtomicBoolean();
 
     /**
      * Construct the filter.
@@ -173,16 +231,11 @@ public class CallerConsentFilter implements Filter {
         return classifyNonAgentCaller(request);
     }
 
+    static final String AGENTS_NOT_ENABLED_MESSAGE = "The data owner has not enabled external agent access.";
+
     /** The agent token of this dispatch, or {@code null} when its credential is not one. */
     private String agentTokenOf(HttpServletRequest request) {
-        String auth = request.getHeader("Authorization");
-        if (auth != null
-                && auth.length() > 7
-                && auth.substring(0, 7).equalsIgnoreCase("Bearer ")
-                && auth.substring(7).startsWith(config.getTokenPrefixAccess())) {
-            return auth.substring(7);
-        }
-        return null;
+        return AgentAdmitFilter.agentTokenOf(request, config);
     }
 
     /** The class of a caller without an agent token: the app's callback decides, default human session. */
@@ -191,6 +244,12 @@ public class CallerConsentFilter implements Filter {
             String cls = options.classifyNonAgent().apply(request);
             if (CALLER_CLASS_IN_APP_AI.equals(cls)) {
                 return CALLER_CLASS_IN_APP_AI;
+            }
+            // Once per filter. The value may come from a credential, so it is
+            // not printed.
+            if (!CALLER_CLASS_HUMAN_SESSION.equals(cls) && unknownClassLogged.compareAndSet(false, true)) {
+                logger.error("AgentAdmit: classifyNonAgent returned neither human_session nor in_app_ai; "
+                    + "such callers are treated as human sessions");
             }
         }
         return CALLER_CLASS_HUMAN_SESSION;
@@ -232,15 +291,14 @@ public class CallerConsentFilter implements Filter {
             AgentAdmitFilter.clearVerificationAttributes(httpReq);
             httpReq.setAttribute("agentadmit.callerClass", CALLER_CLASS_EXTERNAL_AGENT);
 
+            // Declare the exact exercised scope in the same hosted round trip.
+            // consent_first guarantees a denied caller class cannot learn
+            // scope state before this filter returns its consent 403.
+            VerifyTelemetry telemetry =
+                VerifyTelemetry.forConsentFirstRequest(httpReq, options.requiredScope());
             IntrospectionClient.IntrospectionResult result;
             try {
-                // Declare the exact exercised scope in the same hosted round
-                // trip. consent_first guarantees a denied caller class cannot
-                // learn scope state before this filter returns its consent 403.
-                result = introspectionClient.verify(
-                    token,
-                    VerifyTelemetry.forConsentFirstRequest(httpReq, options.requiredScope())
-                );
+                result = introspectionClient.verify(token, telemetry);
             } catch (AgentAdmitException.ActiveErrorDenial e) {
                 // Hosted refusal of this call on an active token (e.g.
                 // bound_exceeded): always a 403 denial with the canonical
@@ -262,27 +320,27 @@ public class CallerConsentFilter implements Filter {
             // The hosted service omits the verdict when its consent-store read
             // fails (designed degraded mode), so an absent or malformed verdict
             // is resolved through the Consent Ledger — never treated as a grant.
+            //
+            // The inline verdict is class-wide. A refusal there stands; a
+            // grant does not speak for a named scope group, so the Ledger is
+            // asked for that group too.
             Map<String, Object> consent = result.consent();
-            if (consent == null || !(consent.get("granted") instanceof Boolean)) {
+            boolean inline = consent != null && consent.get("granted") instanceof Boolean;
+            if (!inline || (Boolean.TRUE.equals(consent.get("granted")) && hasScopeGroup())) {
                 String owner = result.userId();
                 if (owner == null || owner.isEmpty()) {
                     writeError(httpResp, 503, "consent_unavailable",
-                        "introspection carried no consent verdict and no resolvable data owner");
+                        "introspection carried no resolvable data owner for the consent check");
                     return;
                 }
-                try {
-                    consent = consentClient.checkConsent(
-                        owner, CALLER_CLASS_EXTERNAL_AGENT, options.scopeGroup());
-                } catch (Exception e) {
-                    // Fail closed: an unreachable or erroring ledger denies, never allows.
-                    logger.warn("Consent Ledger unavailable for external_agent fallback: {}", e.getMessage());
+                consent = askLedger(owner, CALLER_CLASS_EXTERNAL_AGENT);
+                if (consent == null) {
                     writeError(httpResp, 503, "consent_unavailable", "Consent check failed");
                     return;
                 }
             }
             if (!Boolean.TRUE.equals(consent.get("granted"))) {
-                writeError(httpResp, 403, "consent_not_granted",
-                    "The data owner has not enabled external agent access.");
+                writeError(httpResp, 403, "consent_not_granted", AGENTS_NOT_ENABLED_MESSAGE);
                 return;
             }
 
@@ -319,7 +377,26 @@ public class CallerConsentFilter implements Filter {
             // result dispatch of this same call pass without a second verify.
             httpReq.setAttribute(AgentAdmitFilter.VERIFIED_CALL_ATTRIBUTE,
                 AgentAdmitFilter.verifiedCallOf(this, httpReq, token));
-            chain.doFilter(request, response);
+
+            // While the chain runs, an AgentAdmitFilter behind this one goes
+            // by this verification for the same call.
+            String sent = telemetry.scopeUsed();
+            ConsentedCall call = new ConsentedCall(this, introspectionClient, httpReq,
+                sent != null && sent.equals(options.requiredScope()) ? sent : null, result.auditRowId());
+            AsyncTrackingHttpServletRequest tracking = null;
+            if (options.reportOutcomeAfterResponse()
+                    && AgentAdmitFilter.isReportable(result.auditRowId()) && call.claimReport()) {
+                tracking = new AsyncTrackingHttpServletRequest(httpReq);
+            }
+            Object outerFront = httpReq.getAttribute(ConsentedCall.FRONT_ATTRIBUTE);
+            httpReq.setAttribute(ConsentedCall.FRONT_ATTRIBUTE, call);
+            try {
+                chain.doFilter(tracking != null ? tracking : request, response);
+            } finally {
+                call.end();
+                setOrRemove(httpReq, ConsentedCall.FRONT_ATTRIBUTE, outerFront);
+            }
+            AgentAdmitFilter.reportAfterChain(introspectionClient, tracking, response, result.auditRowId());
             return;
         }
 
@@ -354,12 +431,8 @@ public class CallerConsentFilter implements Filter {
                     "resolveDataOwnerId is required for the in_app_ai path");
                 return;
             }
-            Map<String, Object> verdict;
-            try {
-                verdict = consentClient.checkConsent(owner, CALLER_CLASS_IN_APP_AI, options.scopeGroup());
-            } catch (Exception e) {
-                // Fail closed: an unreachable or erroring ledger denies, never allows.
-                logger.warn("Consent Ledger unavailable for in_app_ai check: {}", e.getMessage());
+            Map<String, Object> verdict = askLedger(owner, CALLER_CLASS_IN_APP_AI);
+            if (verdict == null) {
                 writeError(httpResp, 503, "consent_unavailable", "Consent check failed");
                 return;
             }
@@ -382,11 +455,8 @@ public class CallerConsentFilter implements Filter {
                     "resolveDataOwnerId is required when gateHuman is set");
                 return;
             }
-            Map<String, Object> verdict;
-            try {
-                verdict = consentClient.checkConsent(owner, CALLER_CLASS_HUMAN_SESSION, options.scopeGroup());
-            } catch (Exception e) {
-                logger.warn("Consent Ledger unavailable for human_session check: {}", e.getMessage());
+            Map<String, Object> verdict = askLedger(owner, CALLER_CLASS_HUMAN_SESSION);
+            if (verdict == null) {
                 writeError(httpResp, 503, "consent_unavailable", "Consent check failed");
                 return;
             }
@@ -404,6 +474,27 @@ public class CallerConsentFilter implements Filter {
         // Default: defer the human path to the app's existing authorization.
         httpReq.setAttribute("agentadmit.authType", "user");
         chain.doFilter(request, response);
+    }
+
+    private boolean hasScopeGroup() {
+        return options.scopeGroup() != null && !options.scopeGroup().isBlank();
+    }
+
+    /**
+     * The Ledger's verdict, or {@code null} when it gave none: an unreachable
+     * or erroring ledger, or an answer without a true or false, denies.
+     */
+    private Map<String, Object> askLedger(String owner, String callerClass) {
+        try {
+            Map<String, Object> verdict = consentClient.checkConsent(owner, callerClass, options.scopeGroup());
+            if (verdict != null && verdict.get("granted") instanceof Boolean) {
+                return verdict;
+            }
+            logger.warn("Consent Ledger answered the {} check without a verdict", callerClass);
+        } catch (Exception e) {
+            logger.warn("Consent Ledger unavailable for {} check: {}", callerClass, e.getMessage());
+        }
+        return null;
     }
 
     private String resolveOwner(HttpServletRequest request) {

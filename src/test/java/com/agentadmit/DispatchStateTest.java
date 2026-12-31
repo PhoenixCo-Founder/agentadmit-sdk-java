@@ -530,7 +530,7 @@ class DispatchStateTest {
     }
 
     /** Where Spring MVC has the request when it dispatches the result of an asynchronous handler. */
-    private static MockHttpServletRequest resultDispatch(MockHttpServletRequest req) throws Exception {
+    static MockHttpServletRequest resultDispatch(MockHttpServletRequest req) throws Exception {
         req.setAsyncSupported(true);
         org.springframework.web.context.request.async.WebAsyncManager manager =
             org.springframework.web.context.request.async.WebAsyncUtils.getAsyncManager(req);

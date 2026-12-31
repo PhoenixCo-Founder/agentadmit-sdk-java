@@ -107,6 +107,16 @@ class OutcomeReportingTest {
     }
 
     @Test
+    void aBlankRowIdIsNoReceipt() {
+        for (String row : new String[] {"", "  "}) {
+            CapturingClient client = new CapturingClient(null,
+                stubResponse(201, "{\"outcome_row_id\":\"" + row + "\",\"outcome\":\"executed\"}"));
+            assertThrows(AgentAdmitException.class,
+                () -> client.reportOutcome(AUDIT_ROW, IntrospectionClient.Outcome.EXECUTED, null));
+        }
+    }
+
+    @Test
     void verifyParsesAuditRowId() {
         CapturingClient client = new CapturingClient(
             stubResponse(200, verifyBodyWithAuditRow(AUDIT_ROW)),
@@ -138,7 +148,7 @@ class OutcomeReportingTest {
     }
 
     @Test
-    void unknownOutcomeIsOnlySentWhenExplicitlyRequested() {
+    void anUnknownOutcomeCanBeReportedByHand() {
         CapturingClient client = new CapturingClient(
             stubResponse(200, verifyBodyWithAuditRow(AUDIT_ROW)),
             stubResponse(200, OUTCOME_RESPONSE.replace("\"executed\"", "\"unknown\"")));
@@ -176,10 +186,10 @@ class OutcomeReportingTest {
     }
 
     @Test
-    void filterReportsFailedAfterErrorAppResponse() throws Exception {
+    void filterReportsUnknownAfterAServerError() throws Exception {
         CapturingClient client = new CapturingClient(
             stubResponse(200, verifyBodyWithAuditRow(AUDIT_ROW)),
-            stubResponse(201, OUTCOME_RESPONSE.replace("\"executed\"", "\"failed\"")));
+            stubResponse(201, OUTCOME_RESPONSE.replace("\"executed\"", "\"unknown\"")));
         AgentAdmitFilter filter = new AgentAdmitFilter(
             configWith(), client, r -> "write:payments",
             AgentAdmitFilter.Options.withOutcomeReporting());
@@ -195,7 +205,7 @@ class OutcomeReportingTest {
 
         filter.doFilter(agentRequest(), resp, chain);
 
-        assertEquals("failed", client.lastOutcomeBody.get("outcome"));
+        assertEquals("unknown", client.lastOutcomeBody.get("outcome"));
         assertEquals("5xx", client.lastOutcomeBody.get("status_class"));
     }
 
