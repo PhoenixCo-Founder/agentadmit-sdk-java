@@ -481,8 +481,8 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a user-verified ceremony produces an attestation; the
-   agent cannot complete it.
+   summary they saw. Only a signature from a passkey already on file for that
+   user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
    the hosted service consumes the attestation once (exact action only), and
@@ -997,7 +997,7 @@ Inject `AlertsClient` into your Spring service and monitor suspicious agent acti
 private AlertsClient alertsClient;
 ```
 
-Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_ATTEMPTS`, `ALERT_TYPE_BURST_PATTERN`, `ALERT_TYPE_STALE_REACTIVATION`, `ALERT_TYPE_NEW_SCOPE_USAGE`, `ALERT_TYPE_REVOKED_CONNECTION_ATTEMPT`.
+Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_ATTEMPTS`, `ALERT_TYPE_BURST_PATTERN`, `ALERT_TYPE_STALE_REACTIVATION`, `ALERT_TYPE_NEW_SCOPE_USAGE`, `ALERT_TYPE_REVOKED_CONNECTION_ATTEMPT`. The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
 
 ### Configure Alert Thresholds
 
@@ -1007,12 +1007,15 @@ Map<String, Object> result = alertsClient.configureAlerts(
         .appId("app_abc123")
         .alertType(AlertsClient.ALERT_TYPE_VOLUME_SPIKE)
         .enabled(true)
-        .thresholdValue(100.0)
-        .thresholdWindowMinutes(5)
+        .thresholdValue(3.0)
+        .thresholdWindowMinutes(60)
         .killSwitchEnabled(true)
+        .killSwitchThresholdValue(10.0)
         .build()
 );
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average, 10 revokes at ten times. A kill switch without `killSwitchThresholdValue` never revokes. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 
