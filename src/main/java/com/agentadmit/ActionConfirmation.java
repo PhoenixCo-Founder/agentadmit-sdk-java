@@ -13,14 +13,13 @@ import java.util.Map;
  * a fresh human confirmation. The hosted service answers such a call with
  * {@code active: true} plus {@code error: "confirmation_required"} and this
  * block; the agent hands {@link #actionSessionUrl()} to the human, who
- * confirms with their passkey on AgentAdmit's page (the agent cannot complete
- * the ceremony), then retries the same request with the header
+ * confirms on AgentAdmit's page with a passkey already on file for them (the
+ * link alone confirms nothing), then retries the same request with the header
  * {@value VerifyTelemetry#ACTION_ATTESTATION_HEADER} carrying
  * {@link #actionSessionId()}.
  *
  * <p>The confirmation covers exactly one call: the signature commits to the
- * scope, method, endpoint, request digest, and the summary the human was
- * shown. A retry with a different body, route, or method is refused again with
+ * scope, method, endpoint, request digest, and the summary as it was sent. A retry with a different body, route, or method is refused again with
  * {@code attestation_status: "action_mismatch"}.
  *
  * @param actionSessionId  single-use id the agent presents on its retry
