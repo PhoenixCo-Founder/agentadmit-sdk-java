@@ -19,8 +19,9 @@ import java.util.Map;
  * {@link #actionSessionId()}.
  *
  * <p>The confirmation covers exactly one call: the signature commits to the
- * scope, method, endpoint, request digest, and the summary as it was sent. A retry with a different body, route, or method is refused again with
- * {@code attestation_status: "action_mismatch"}.
+ * scope, method, endpoint, and the request digest and summary that were sent.
+ * A retry with a different route, method or, when a digest was sent, body is
+ * refused again with {@code attestation_status: "action_mismatch"}.
  *
  * @param actionSessionId  single-use id the agent presents on its retry
  * @param actionSessionUrl hosted confirmation page for the human
