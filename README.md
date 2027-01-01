@@ -601,11 +601,13 @@ Notes:
 - The summary is yours. AgentAdmit shows it as the headline of the confirmation
   page and the signature commits to it as sent; it does not verify the description
   against the request.
-- A confirmation covers exactly one call. A retry with a different route, method,
-  summary or, when a request digest was sent, body is refused again with
-  `attestation_status: "action_mismatch"`. Without a digest the body is
-  not part of what was confirmed. The SDK
-  sends the digest when the scope has a summary or an amount.
+- A confirmation covers exactly one call. A retry whose route, method, summary
+  or body digest differs, as sent, is refused again with
+  `attestation_status: "action_mismatch"`. A call that sent no digest is
+  confirmed without its body. `AgentAdmitFilter` sends
+  the digest of a non-empty body on a route with a summary or money option; a
+  call of your own passes it on both calls
+  (`VerifyTelemetry.requestDigestFor(rawBytes)`).
 - Confirmation only applies when the call declares the exercised scope, which
   the auto-configured `RequiredScopeResolver` does for `@RequireScope` routes.
 - Pointing `agentadmit.api-url` at a staging service or local rig now derives
