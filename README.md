@@ -481,8 +481,8 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a user-verified ceremony produces an attestation; the
-   agent cannot complete it.
+   summary as sent. Only a signature from a passkey already on file for that
+   user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
    the hosted service consumes the attestation once (exact action only), and
@@ -599,10 +599,15 @@ step-up can treat it as that confirmation instead of asking the human twice.
 Notes:
 
 - The summary is yours. AgentAdmit shows it as the headline of the confirmation
-  page and commits to the text shown; it does not verify the description
+  page and the signature commits to it as sent; it does not verify the description
   against the request.
-- A confirmation covers exactly one call. A retry with a different body, route,
-  method, or summary is refused again with `attestation_status: "action_mismatch"`.
+- A confirmation covers exactly one call. A retry whose route, method, summary
+  or body digest differs, as sent, is refused again with
+  `attestation_status: "action_mismatch"`. A call that sent no digest is
+  confirmed without its body. `AgentAdmitFilter` sends
+  the digest of a non-empty body on a route with a summary or money option; a
+  call of your own passes it on both calls
+  (`VerifyTelemetry.requestDigestFor(rawBytes)`).
 - Confirmation only applies when the call declares the exercised scope, which
   the auto-configured `RequiredScopeResolver` does for `@RequireScope` routes.
 - Pointing `agentadmit.api-url` at a staging service or local rig now derives
@@ -997,7 +1002,7 @@ Inject `AlertsClient` into your Spring service and monitor suspicious agent acti
 private AlertsClient alertsClient;
 ```
 
-Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_ATTEMPTS`, `ALERT_TYPE_BURST_PATTERN`, `ALERT_TYPE_STALE_REACTIVATION`, `ALERT_TYPE_NEW_SCOPE_USAGE`, `ALERT_TYPE_REVOKED_CONNECTION_ATTEMPT`.
+Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_ATTEMPTS`, `ALERT_TYPE_BURST_PATTERN`, `ALERT_TYPE_STALE_REACTIVATION`, `ALERT_TYPE_NEW_SCOPE_USAGE`, `ALERT_TYPE_REVOKED_CONNECTION_ATTEMPT`. The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
 
 ### Configure Alert Thresholds
 
@@ -1007,12 +1012,15 @@ Map<String, Object> result = alertsClient.configureAlerts(
         .appId("app_abc123")
         .alertType(AlertsClient.ALERT_TYPE_VOLUME_SPIKE)
         .enabled(true)
-        .thresholdValue(100.0)
-        .thresholdWindowMinutes(5)
+        .thresholdValue(3.0)
+        .thresholdWindowMinutes(60)
         .killSwitchEnabled(true)
+        .killSwitchThresholdValue(10.0)
         .build()
 );
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `killSwitchThresholdValue` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. The client throws an `AgentAdmitException` with the status and writes the code to the log. Settings for the whole app, like this example, take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 

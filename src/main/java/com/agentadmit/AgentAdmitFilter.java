@@ -70,8 +70,8 @@ public class AgentAdmitFilter implements Filter {
      * {@value VerifyTelemetry#MAX_ACTION_SUMMARY_LENGTH} characters.
      *
      * <p>The summary is yours: AgentAdmit shows it as the headline of the
-     * confirmation page and commits to the text the human saw. It does not
-     * verify the text against the request.
+     * confirmation page, and the signature commits to the text as sent. It
+     * does not verify the text against the request.
      */
     @FunctionalInterface
     public interface ActionSummary {
